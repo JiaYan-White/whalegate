@@ -106,6 +106,7 @@ func newConsole(s *Server) *console {
 func (c *console) mount(mux *http.ServeMux) {
 	mux.HandleFunc("/api/state", loopbackOnly(c.handleState))
 	mux.HandleFunc("/api/logs", loopbackOnly(c.handleLogs))
+	mux.HandleFunc("/api/requests", loopbackOnly(c.handleRequests))
 	mux.HandleFunc("/api/keys", loopbackOnly(c.handleKeys))
 	mux.HandleFunc("/api/login", loopbackOnly(c.handleLogin))
 	mux.HandleFunc("/api/logout", loopbackOnly(c.handleLogout))
@@ -237,6 +238,29 @@ func (c *console) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"records": c.srv.logbuf.Recent(n)})
+}
+
+// handleRequests serves the request log: GET lists the most recent proxied
+// requests oldest-first, DELETE forgets them.
+func (c *console) handleRequests(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodDelete:
+		c.srv.reqlog.Clear()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case http.MethodGet:
+		n := 200
+		if v := r.URL.Query().Get("n"); v != "" {
+			if parsed, err := parseInt(v); err == nil && parsed > 0 {
+				n = parsed
+			}
+		}
+		if n > 1000 {
+			n = 1000
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"records": c.srv.reqlog.Recent(n)})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or DELETE required")
+	}
 }
 
 func parseInt(s string) (int, error) {

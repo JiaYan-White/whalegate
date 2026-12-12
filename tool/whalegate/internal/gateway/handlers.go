@@ -72,12 +72,14 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *
 	if os.Getenv("WHALEGATE_DUMP_CLIENT") != "" {
 		_ = os.WriteFile(os.Getenv("WHALEGATE_DUMP_CLIENT"), body, 0o644)
 	}
+	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("resp")
 
 	if !req.Stream {
 		s.completeResponses(w, r, route, req, id)
 		return
 	}
+	reqRecFrom(r.Context()).setStream(true)
 
 	if !s.acquireStreamSlot(r.Context()) {
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent streams")
@@ -146,6 +148,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 	if p := os.Getenv("WHALEGATE_DUMP_CLIENT"); p != "" {
 		_ = os.WriteFile(p, body, 0o644)
 	}
+	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("chatcmpl")
 	now := time.Now().Unix()
 
@@ -158,6 +161,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 		writeJSON(w, http.StatusOK, chat.ResponseFromItems(id, req.Model, now, res.Items, res.Usage, res.Finish))
 		return
 	}
+	reqRecFrom(r.Context()).setStream(true)
 
 	if !s.acquireStreamSlot(r.Context()) {
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent streams")
@@ -208,6 +212,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("msg")
 
 	if !req.Stream {
@@ -219,6 +224,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 		writeJSON(w, http.StatusOK, anthropic.ResponseFromItems(id, res.Items, res.Usage, anthropicStopReason(res.Finish)))
 		return
 	}
+	reqRecFrom(r.Context()).setStream(true)
 
 	if !s.acquireStreamSlot(r.Context()) {
 		writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent streams")
@@ -271,6 +277,9 @@ func (s *Server) streamWithFailover(ctx context.Context, route *platformRoute, r
 		res, err := route.adapter.Stream(ctx, req, s.credentialFor(route, acct), guard)
 		if err == nil {
 			route.pool.Warm(acct.Label)
+			rec := reqRecFrom(ctx)
+			rec.setAccount(acct.Label)
+			rec.setUsage(res.Usage)
 			return res, nil
 		}
 		if emitted || ctx.Err() != nil {
@@ -298,6 +307,9 @@ func (s *Server) completeWithFailover(ctx context.Context, route *platformRoute,
 		res, err := route.adapter.Complete(ctx, req, s.credentialFor(route, acct))
 		if err == nil {
 			route.pool.Warm(acct.Label)
+			rec := reqRecFrom(ctx)
+			rec.setAccount(acct.Label)
+			rec.setUsage(res.Usage)
 			return res, nil
 		}
 		lastErr = err

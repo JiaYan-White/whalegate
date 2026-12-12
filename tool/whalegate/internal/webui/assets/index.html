@@ -141,6 +141,19 @@
   table.tbl tbody tr:hover td { background: var(--card-2); }
   .ms { font-variant-numeric: tabular-nums; color: var(--muted); }
   .ms.g { color: var(--ok); } .ms.y { color: var(--warn); } .ms.r { color: var(--bad); }
+  .st { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .st.ok { color: var(--ok); } .st.warn { color: var(--warn); } .st.bad { color: var(--bad); }
+  .reqtime { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .reqwrap { overflow-x: auto; }
+  .reqnote {
+    display: inline-block; max-width: 320px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+  }
+  .reqnote.err { color: var(--bad); }
+  .streamtag {
+    font-size: 10px; padding: 0 5px; border-radius: 99px; margin-left: 5px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent);
+  }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   button.chip {
     all: unset; cursor: pointer; font: 11.5px/1.5 ui-monospace, Consolas, monospace;
@@ -211,6 +224,40 @@
   <section id="logs">
     <div class="card">
       <div class="row" style="margin-bottom:10px">
+        <div class="name" style="flex:1 1 auto">请求日志</div>
+        <select class="inp" id="reqPlatform" title="按平台筛选">
+          <option value="">全部平台</option>
+        </select>
+        <select class="inp" id="reqStatus" title="按状态筛选">
+          <option value="">全部状态</option>
+          <option value="ok">成功</option>
+          <option value="fail">失败</option>
+        </select>
+        <input class="inp" id="reqModel" type="search" placeholder="模型关键字…" autocomplete="off" style="min-width:150px">
+        <label class="sub" style="display:flex;align-items:center;gap:5px">
+          <input type="checkbox" id="reqAuto"> 自动刷新 (2s)
+        </label>
+        <button class="act" id="refreshRequests">刷新</button>
+        <button class="act" id="copyRequests">复制</button>
+        <button class="act" id="clearRequests">清空</button>
+        <span class="sub" id="reqCount"></span>
+      </div>
+      <div id="reqNotice"></div>
+      <div class="reqwrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>时间</th><th>平台</th><th>模型</th><th>状态</th>
+              <th>耗时</th><th>tokens</th><th>账户</th><th>说明</th>
+            </tr>
+          </thead>
+          <tbody id="reqBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <div class="name" style="flex:1 1 auto">服务日志</div>
         <button class="act" id="refreshLogs">刷新</button>
         <select class="inp" id="logLevel" title="按级别筛选">
           <option value="">全部级别</option>
@@ -1184,7 +1231,7 @@ function renderUsage() {
 function goTab(name) {
   document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
   document.querySelectorAll("section").forEach((x) => x.classList.toggle("active", x.id === name));
-  if (name === "logs") loadLogs();
+  if (name === "logs") { loadLogs(); enterRequests(); }
   else if (name === "usage") renderUsage();
   else if (name === "platforms") renderPlatforms();
   else if (name === "overview") renderOverview();
@@ -1344,6 +1391,12 @@ function renderOverview() {
   tbl.appendChild(tb);
   card.appendChild(tbl);
   root.appendChild(card);
+
+  // Request stats come from /api/requests, aggregated here in the browser. The
+  // numbers live in module state because this function rebuilds the page on
+  // every poll; a card that read them from the DOM would lose them each tick.
+  root.appendChild(requestStatsCard());
+  ensureRequestStats();
 }
 
 // testAllPlatforms probes every enabled platform in sequence. Sequential, not
@@ -1690,6 +1743,523 @@ function setLogAuto(on) {
   if (on) logTimer = setInterval(loadLogs, 2000);
 }
 
+// ---- Request-level log view ---------------------------------------------
+// Everything the request table and the overview stats card need lives in module
+// state, never only in the DOM: the /api/state poll repaints the active page,
+// and a view that kept its data or filters in the DOM would be wiped a second
+// after it arrived. The auto-refresh switch is independent of that poll and off
+// by default, so a table you are reading does not move under you.
+let reqRecords = [];   // last /api/requests answer, oldest first, as served
+let reqErr = "";       // last fetch error; drives the "not ready" notice
+let reqErrAt = 0;
+let reqLoaded = false; // have we tried to fetch at least once?
+let reqPlatform = "";  // platform filter ("" = all)
+let reqStatus = "";    // "" | "ok" | "fail"
+let reqModel = "";     // model keyword filter
+let reqAuto = false;
+let reqTimer = null;
+let reqRenderSig = "";
+let reqStats = null;   // browser-side aggregate of /api/requests?n=500
+let reqStatsErr = "";
+let reqStatsAt = 0;
+let reqStatsInflight = false;
+const REQ_LIST_N = 200;
+const REQ_STATS_N = 500;
+
+// fmtTokens shortens big counts the way operators read them: 1200 -> 1.2k.
+function fmtTokens(n) {
+  n = n || 0;
+  if (n < 1000) return String(n);
+  const k = n / 1000;
+  return (k >= 10 ? String(Math.round(k)) : k.toFixed(1).replace(/\.0$/, "")) + "k";
+}
+
+// fmtDur renders a duration the way the log contract asks: 123ms or 1.24s.
+function fmtDur(ms) {
+  if (!(ms > 0)) return "—";
+  if (ms >= 1000) return (ms / 1000).toFixed(2) + "s";
+  return Math.round(ms) + "ms";
+}
+
+function fmtTime(t) {
+  if (!t) return "—";
+  const d = new Date(t);
+  if (isNaN(d.getTime())) return String(t).slice(11, 19) || String(t);
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function truncate(s, n) {
+  s = String(s == null ? "" : s);
+  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+// reqStatusClass colours a status code: 2xx green, 4xx amber, 5xx red.
+function reqStatusClass(status) {
+  if (!(status > 0)) return "";
+  if (status >= 500) return "bad";
+  if (status >= 400) return "warn";
+  if (status >= 200 && status < 300) return "ok";
+  return "";
+}
+
+function fmtTokensCell(r) {
+  const inT = r.input_tokens || 0;
+  const outT = r.output_tokens || 0;
+  const cached = r.cached_tokens || 0;
+  if (!inT && !outT && !cached) return "—";
+  let s = fmtTokens(inT) + "/" + fmtTokens(outT);
+  if (cached > 0) s += "  缓存 " + fmtTokens(cached);
+  return s;
+}
+
+// visibleRequests applies the filters and returns newest first. The API serves
+// oldest first; a log table where new rows land below the fold would be useless,
+// and auto-refresh would have nothing to show.
+function visibleRequests() {
+  const needle = (reqModel || "").trim().toLowerCase();
+  const out = [];
+  for (let i = reqRecords.length - 1; i >= 0; i--) {
+    const r = reqRecords[i];
+    if (reqPlatform && (r.platform || "") !== reqPlatform) continue;
+    const st = r.status || 0;
+    if (reqStatus === "ok" && !(st >= 200 && st < 300)) continue;
+    if (reqStatus === "fail" && !(st >= 400)) continue;
+    if (needle) {
+      const hay = ((r.model || "") + " " + (r.path || "")).toLowerCase();
+      if (!hay.includes(needle)) continue;
+    }
+    out.push(r);
+  }
+  return out;
+}
+
+function reqPlatforms() {
+  const set = new Set();
+  for (const r of reqRecords) if (r.platform) set.add(r.platform);
+  return [...set].sort();
+}
+
+// syncReqControls rebuilds the platform dropdown from the records and restores
+// the stored filter values. The option list is only rebuilt when it actually
+// changed, so an open dropdown is not reset by a repaint.
+function syncReqControls() {
+  const sel = $("#reqPlatform");
+  if (sel) {
+    const list = reqPlatforms();
+    const sig = list.join("\u0001");
+    if (sel.dataset.sig !== sig) {
+      sel.innerHTML = "";
+      const all = document.createElement("option");
+      all.value = "";
+      all.textContent = "全部平台";
+      sel.appendChild(all);
+      for (const p of list) {
+        const o = document.createElement("option");
+        o.value = p;
+        o.textContent = p;
+        sel.appendChild(o);
+      }
+      sel.dataset.sig = sig;
+    }
+    if (sel.value !== reqPlatform) {
+      sel.value = reqPlatform;
+      // The stored platform can outlive its option (records cleared, or the
+      // platform aged out of the window). Drop the filter then, so the dropdown
+      // and the filter it drives can never disagree.
+      if (sel.value !== reqPlatform) reqPlatform = "";
+    }
+  }
+  const ss = $("#reqStatus");
+  if (ss && ss.value !== reqStatus) ss.value = reqStatus;
+  const mi = $("#reqModel");
+  // Never overwrite what the user is typing into.
+  if (mi && document.activeElement !== mi && mi.value !== reqModel) mi.value = reqModel;
+  const cb = $("#reqAuto");
+  if (cb && cb.checked !== reqAuto) cb.checked = reqAuto;
+}
+
+function requestRow(r) {
+  const tr = document.createElement("tr");
+
+  const cTime = document.createElement("td");
+  cTime.className = "reqtime";
+  cTime.textContent = fmtTime(r.time);
+  cTime.title = r.time || "";
+  tr.appendChild(cTime);
+
+  const cPlat = document.createElement("td");
+  cPlat.textContent = r.platform || "—";
+  tr.appendChild(cPlat);
+
+  const cModel = document.createElement("td");
+  cModel.className = "sub";
+  const mspan = document.createElement("span");
+  mspan.className = "reqnote";
+  mspan.textContent = r.model || "—";
+  mspan.title = r.model || "";
+  cModel.appendChild(mspan);
+  tr.appendChild(cModel);
+
+  const cStatus = document.createElement("td");
+  const sspan = document.createElement("span");
+  sspan.className = "st" + (reqStatusClass(r.status) ? " " + reqStatusClass(r.status) : "");
+  sspan.textContent = (r.status === undefined || r.status === null) ? "—" : String(r.status);
+  cStatus.appendChild(sspan);
+  if (r.stream) {
+    const st = document.createElement("span");
+    st.className = "streamtag";
+    st.textContent = "流";
+    st.title = "流式响应";
+    cStatus.appendChild(st);
+  }
+  tr.appendChild(cStatus);
+
+  const cDur = document.createElement("td");
+  cDur.className = "ms " + ((r.status || 0) >= 400 ? "r" : latencyClass(r.duration_ms));
+  cDur.textContent = fmtDur(r.duration_ms);
+  tr.appendChild(cDur);
+
+  const cTok = document.createElement("td");
+  cTok.className = "sub";
+  cTok.textContent = fmtTokensCell(r);
+  tr.appendChild(cTok);
+
+  const cAcc = document.createElement("td");
+  cAcc.className = "sub";
+  cAcc.textContent = r.account || "—";
+  if (r.client_key) cAcc.title = "客户端 key: " + r.client_key;
+  tr.appendChild(cAcc);
+
+  const cNote = document.createElement("td");
+  cNote.className = "sub";
+  let full;
+  if ((r.status || 0) >= 400 || r.error) {
+    const parts = [];
+    if (r.error_code) parts.push("[" + r.error_code + "]");
+    if (r.error) parts.push(r.error);
+    full = parts.join(" ") || ("HTTP " + r.status);
+    cNote.className = "sub";
+    const nspan = document.createElement("span");
+    nspan.className = "reqnote err";
+    nspan.textContent = truncate(full, 60);
+    nspan.title = full;
+    cNote.appendChild(nspan);
+  } else {
+    full = ((r.method || "") + " " + (r.path || "")).trim() || "—";
+    const nspan = document.createElement("span");
+    nspan.className = "reqnote";
+    nspan.textContent = truncate(full, 60);
+    nspan.title = full;
+    cNote.appendChild(nspan);
+  }
+  tr.appendChild(cNote);
+  return tr;
+}
+
+// reqSignature is a cheap fingerprint of everything that affects the table.
+// When it is unchanged a repaint can skip rebuilding the rows, so the poll never
+// scrolls the table out from under the reader.
+function reqSignature() {
+  const last = reqRecords.length ? reqRecords[reqRecords.length - 1] : null;
+  return [
+    reqRecords.length, reqPlatform, reqStatus, reqModel, reqErr,
+    last ? (last.time || "") + ":" + (last.status || 0) : "",
+  ].join("|");
+}
+
+function renderRequests() {
+  const body = $("#reqBody");
+  if (!body) return;
+  // Sync first: it can drop a stale platform filter, and the signature has to
+  // reflect the state we actually render.
+  syncReqControls();
+  const sig = reqSignature();
+  if (sig === reqRenderSig && body.childElementCount) return;
+  reqRenderSig = sig;
+
+  const notice = $("#reqNotice");
+  if (notice) {
+    notice.innerHTML = "";
+    if (reqErr) {
+      const w = document.createElement("div");
+      w.className = "warnbox";
+      w.textContent = "后端请求日志未就绪（GET /api/requests 不可用）：" + reqErr +
+        "。当前网关可能还是不含请求日志的旧版本；重新编译并重启网关后这里会自动恢复。";
+      notice.appendChild(w);
+    }
+  }
+
+  const rows = visibleRequests();
+  body.innerHTML = "";
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 8;
+    td.className = "empty";
+    td.style.padding = "18px 0";
+    td.textContent = reqErr ? "请求日志不可用" :
+      (reqRecords.length ? "没有匹配的请求" : "暂无请求记录（先向网关发几次请求）");
+    tr.appendChild(td);
+    body.appendChild(tr);
+  } else {
+    for (const r of rows) body.appendChild(requestRow(r));
+  }
+
+  const cnt = $("#reqCount");
+  if (cnt) cnt.textContent = "显示 " + rows.length + " / 共 " + reqRecords.length + " 条";
+}
+
+async function loadRequests() {
+  try {
+    const r = await api("/api/requests?n=" + REQ_LIST_N);
+    reqRecords = Array.isArray(r.records) ? r.records : [];
+    reqErr = "";
+    reqErrAt = 0;
+  } catch (e) {
+    // 404 on an older binary is expected, not exceptional: keep whatever rows we
+    // already have and say so quietly instead of blanking the view.
+    reqErr = e.message;
+    reqErrAt = Date.now();
+  }
+  reqLoaded = true;
+  reqRenderSig = "";
+  renderRequests();
+}
+
+// setReqAuto is the request table's own 2s switch. Deliberately not wired to the
+// /api/state poll: refreshing a log you are reading should be your choice.
+function setReqAuto(on) {
+  reqAuto = !!on;
+  clearInterval(reqTimer);
+  reqTimer = null;
+  if (reqAuto) {
+    reqTimer = setInterval(() => {
+      const b = document.querySelector("nav button.active");
+      if (b && b.dataset.tab === "logs") loadRequests();
+    }, 2000);
+  }
+  const cb = $("#reqAuto");
+  if (cb) cb.checked = reqAuto;
+}
+
+// enterRequests restores the view from module state when the tab opens, and
+// retries a failed fetch after a while so a gateway rebuild is picked up without
+// a page reload. It never refetches on every poll.
+function enterRequests() {
+  const stale = reqErr && (Date.now() - reqErrAt > 15000);
+  if (!reqLoaded || stale) loadRequests();
+  else renderRequests();
+}
+
+async function clearRequests(btn) {
+  if (!confirm("清空全部请求日志？此操作不可撤销。")) return;
+  btn.disabled = true;
+  try {
+    await api("/api/requests", { method: "DELETE" });
+    reqRecords = [];
+    reqErr = "";
+    reqErrAt = 0;
+    reqLoaded = true;
+    reqStats = null;
+    reqStatsErr = "";
+    reqStatsAt = 0; // make the overview card refetch on its next paint
+    reqRenderSig = "";
+    renderRequests();
+  } catch (e) {
+    alert("清空失败: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyRequests(btn) {
+  const rows = visibleRequests();
+  const head = ["time", "platform", "model", "status", "duration_ms", "stream",
+    "input_tokens", "output_tokens", "cached_tokens", "account", "error_code",
+    "error", "path"];
+  const lines = [head.join("\t")];
+  for (const r of rows) {
+    lines.push([
+      r.time || "", r.platform || "", r.model || "",
+      r.status === undefined || r.status === null ? "" : r.status,
+      r.duration_ms === undefined || r.duration_ms === null ? "" : r.duration_ms,
+      r.stream ? "true" : "false",
+      r.input_tokens || 0, r.output_tokens || 0, r.cached_tokens || 0,
+      r.account || "", r.error_code || "", r.error || "", r.path || "",
+    ].join("\t"));
+  }
+  await copyText(rows.length ? lines.join("\n") : "", btn, "没有可复制的请求");
+}
+
+// copyText shares the clipboard fallback with the service-log view: the async
+// clipboard API needs a secure context, and a textarea copy costs little.
+async function copyText(text, btn, emptyMsg) {
+  const label = btn.textContent;
+  if (!text) {
+    btn.textContent = emptyMsg || "没有可复制的内容";
+    setTimeout(() => { btn.textContent = label; }, 1200);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "已复制";
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); btn.textContent = "已复制"; }
+    catch (e2) { btn.textContent = "复制失败"; }
+    document.body.removeChild(ta);
+  }
+  setTimeout(() => { btn.textContent = label; }, 1200);
+}
+
+// aggregateRequests rolls the last N records into the overview numbers. All of
+// it happens here: the backend serves raw records and nothing else.
+function aggregateRequests(records) {
+  const n = records.length;
+  let ok = 0, fail = 0, sumMs = 0, inTok = 0, outTok = 0;
+  const durs = [];
+  const byPlatform = new Map();
+  const byModel = new Map();
+  for (const r of records) {
+    const st = r.status || 0;
+    if (st >= 200 && st < 300) ok++;
+    else if (st >= 400) fail++;
+    if (r.duration_ms > 0) { sumMs += r.duration_ms; durs.push(r.duration_ms); }
+    inTok += r.input_tokens || 0;
+    outTok += r.output_tokens || 0;
+    const p = r.platform || "(未知平台)";
+    byPlatform.set(p, (byPlatform.get(p) || 0) + 1);
+    if (r.model) byModel.set(r.model, (byModel.get(r.model) || 0) + 1);
+  }
+  durs.sort((a, b) => a - b);
+  // Nearest-rank P95, the definition one-api reports, so the numbers match.
+  const p95 = durs.length ? durs[Math.min(durs.length - 1, Math.ceil(durs.length * 0.95) - 1)] : 0;
+  const top = (m) => [...m.entries()]
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+    .slice(0, 3);
+  return {
+    n, ok, fail,
+    rate: n ? ok / n : 0,
+    avg: durs.length ? sumMs / durs.length : 0,
+    p95, inTok, outTok,
+    platforms: top(byPlatform),
+    models: top(byModel),
+  };
+}
+
+function topList(title, items) {
+  const d = document.createElement("div");
+  d.style.marginTop = "10px";
+  const h = document.createElement("div");
+  h.className = "sub";
+  h.style.fontWeight = "600";
+  h.textContent = title;
+  d.appendChild(h);
+  if (!items.length) {
+    const e = document.createElement("div");
+    e.className = "sub";
+    e.textContent = "暂无数据";
+    d.appendChild(e);
+    return d;
+  }
+  const chips = document.createElement("div");
+  chips.className = "chips";
+  chips.style.marginTop = "6px";
+  for (const pair of items) {
+    const c = document.createElement("span");
+    c.className = "tag";
+    c.textContent = pair[0] + " · " + pair[1];
+    chips.appendChild(c);
+  }
+  d.appendChild(chips);
+  return d;
+}
+
+function requestStatsCard() {
+  const card = document.createElement("div");
+  card.className = "card";
+
+  const bar = document.createElement("div");
+  bar.className = "row";
+  bar.style.marginBottom = "10px";
+  const title = document.createElement("div");
+  title.className = "name";
+  title.style.flex = "1 1 auto";
+  title.textContent = "请求统计";
+  bar.appendChild(title);
+  const note = document.createElement("span");
+  note.className = "sub";
+  note.textContent = "最近 " + REQ_STATS_N + " 条 · 前端聚合";
+  bar.appendChild(note);
+  const btn = document.createElement("button");
+  btn.className = "act";
+  btn.textContent = "刷新";
+  btn.onclick = () => { reqStatsAt = 0; loadRequestStats(); };
+  bar.appendChild(btn);
+  card.appendChild(bar);
+
+  if (reqStatsErr) {
+    const w = document.createElement("div");
+    w.className = "warnbox";
+    w.textContent = "后端请求日志未就绪（GET /api/requests 不可用）：" + reqStatsErr +
+      "。重新编译并重启网关后即可看到统计。";
+    card.appendChild(w);
+    return card;
+  }
+  if (!reqStats) {
+    const w = document.createElement("div");
+    w.className = "sub";
+    w.textContent = "加载中…";
+    card.appendChild(w);
+    return card;
+  }
+
+  const s = reqStats;
+  const grid = document.createElement("div");
+  grid.className = "stats";
+  grid.style.marginBottom = "0";
+  grid.appendChild(statCard("总请求", String(s.n)));
+  grid.appendChild(statCard("成功 / 失败", s.ok + " / " + s.fail));
+  grid.appendChild(statCard("成功率", s.n ? (s.rate * 100).toFixed(1) + "%" : "—"));
+  grid.appendChild(statCard("平均耗时", s.avg > 0 ? fmtDur(s.avg) : "—"));
+  grid.appendChild(statCard("P95 耗时", s.p95 > 0 ? fmtDur(s.p95) : "—"));
+  grid.appendChild(statCard("输入 / 输出 tokens", fmtTokens(s.inTok) + " / " + fmtTokens(s.outTok)));
+  card.appendChild(grid);
+  card.appendChild(topList("最活跃平台 Top 3", s.platforms));
+  card.appendChild(topList("最常用模型 Top 3", s.models));
+  return card;
+}
+
+// ensureRequestStats refreshes the aggregate at most every few seconds, so the
+// 1s page poll cannot turn into one /api/requests call per second. Errors back
+// off further, because an unavailable endpoint should not be hammered.
+function ensureRequestStats() {
+  if (reqStatsInflight) return;
+  const ttl = reqStatsErr ? 15000 : 5000;
+  if (Date.now() - reqStatsAt < ttl) return;
+  loadRequestStats();
+}
+
+async function loadRequestStats() {
+  if (reqStatsInflight) return;
+  reqStatsInflight = true;
+  reqStatsAt = Date.now();
+  try {
+    const r = await api("/api/requests?n=" + REQ_STATS_N);
+    reqStats = aggregateRequests(Array.isArray(r.records) ? r.records : []);
+    reqStatsErr = "";
+  } catch (e) {
+    reqStatsErr = e.message;
+  } finally {
+    reqStatsInflight = false;
+  }
+  const b = document.querySelector("nav button.active");
+  if (b && b.dataset.tab === "overview") renderOverview();
+}
+
 document.querySelectorAll("nav button").forEach((b) => {
   b.onclick = () => goTab(b.dataset.tab);
 });
@@ -1706,6 +2276,13 @@ $("#logLevel").onchange = renderLogs;
 $("#logFilter").oninput = renderLogs;
 $("#copyLogs").onclick = (e) => copyLogs(e.target);
 $("#logAuto").onchange = (e) => setLogAuto(e.target.checked);
+$("#refreshRequests").onclick = () => loadRequests();
+$("#reqPlatform").onchange = (e) => { reqPlatform = e.target.value; renderRequests(); };
+$("#reqStatus").onchange = (e) => { reqStatus = e.target.value; renderRequests(); };
+$("#reqModel").oninput = (e) => { reqModel = e.target.value; renderRequests(); };
+$("#reqAuto").onchange = (e) => setReqAuto(e.target.checked);
+$("#copyRequests").onclick = (e) => copyRequests(e.target);
+$("#clearRequests").onclick = (e) => clearRequests(e.target);
 refresh();
 </script>
 </body>

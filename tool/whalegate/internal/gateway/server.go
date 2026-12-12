@@ -52,6 +52,8 @@ type Server struct {
 	vault *session.Vault
 	// logbuf keeps recent log lines for the console window.
 	logbuf *logbuf.Buffer
+	// reqlog keeps recent proxied requests for the console's request table.
+	reqlog *requestLog
 	// version is reported by the console and /healthz.
 	version string
 	// console serves the local management API.
@@ -111,6 +113,7 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		sem:     make(chan struct{}, cfg.Limits.MaxConcurrentStreams),
 		byName:  map[string]*platformRoute{},
 		logbuf:  buf,
+		reqlog:  newRequestLog(500),
 		version: version,
 	}
 	s.console = newConsole(s)
@@ -313,6 +316,30 @@ func (s *Server) handlePlatformRoot(w http.ResponseWriter, r *http.Request) {
 
 // dispatch handles a v1 request for one platform. path begins with "/v1/".
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platformRoute, path string) {
+	// Every proxied request gets a record, whatever the outcome: a 401 or a 503
+	// is exactly what the console's request table exists to show. The console's
+	// own /api/* routes never reach dispatch, so they are never logged here.
+	start := time.Now()
+	rr := &reqRec{rec: RequestRecord{
+		Method:    r.Method,
+		Path:      r.URL.Path,
+		Platform:  route.cfg.Name,
+		ClientKey: clientKeyHint(r),
+	}}
+	r = r.WithContext(withReqRec(r.Context(), rr))
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr}
+	w = sw
+	defer func() {
+		out := rr.snapshot()
+		out.Time = start
+		out.DurationMS = time.Since(start).Milliseconds()
+		out.Status = sw.status
+		if out.Status == 0 {
+			// Nothing committed a status; net/http answers 200 itself.
+			out.Status = http.StatusOK
+		}
+		s.reqlog.Add(out)
+	}()
 	if disabled, reason := s.routeState(route); disabled {
 		writeError(w, http.StatusServiceUnavailable, "platform_unconfigured", reason)
 		return
@@ -470,6 +497,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
+	// Record the code and message for the request log without touching the
+	// response body: a wrapped writer (dispatch) learns what the client was
+	// told; an unwrapped one (the console) simply ignores this.
+	if sw, ok := w.(*statusWriter); ok {
+		sw.setError(code, msg)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(responses.ErrorEnvelope{Error: responses.APIError{Code: code, Message: msg}})
