@@ -56,21 +56,29 @@ type stateResponse struct {
 
 // platformState is one row in the console's platform table.
 type platformState struct {
-	Name      string          `json:"name"`
-	Type      string          `json:"type"`
-	BaseURL   string          `json:"base_url"`
-	IsWeb     bool            `json:"is_web"`
-	Models    []string        `json:"models"`
-	Endpoint  string          `json:"endpoint"`
-	Listen    string          `json:"listen,omitempty"`
-	KeyHint   string          `json:"key_hint"`
-	Accounts  int             `json:"accounts"`
-	Strategy  string          `json:"strategy"`
-	Enabled   bool            `json:"enabled"`
-	Status    string          `json:"status"`
-	StatusMsg string          `json:"status_message,omitempty"`
-	Session   *session.Status `json:"session,omitempty"`
-	Recipe    *recipeInfo     `json:"recipe,omitempty"`
+	Name     string   `json:"name"`
+	Type     string   `json:"type"`
+	BaseURL  string   `json:"base_url"`
+	IsWeb    bool     `json:"is_web"`
+	Models   []string `json:"models"`
+	Endpoint string   `json:"endpoint"`
+	Listen   string   `json:"listen,omitempty"`
+	KeyHint  string   `json:"key_hint"`
+	Accounts int      `json:"accounts"`
+	// AccountLabels names the accounts so the console can offer a picker when a
+	// platform has more than one credential.
+	AccountLabels []string `json:"account_labels,omitempty"`
+	// HasKey / KeySource say whether the platform has a usable credential and
+	// where it came from. The key itself is never sent to the page.
+	HasKey     bool            `json:"has_key"`
+	KeySource  string          `json:"key_source"`
+	CanEditKey bool            `json:"can_edit_key"`
+	Strategy   string          `json:"strategy"`
+	Enabled    bool            `json:"enabled"`
+	Status     string          `json:"status"`
+	StatusMsg  string          `json:"status_message,omitempty"`
+	Session    *session.Status `json:"session,omitempty"`
+	Recipe     *recipeInfo     `json:"recipe,omitempty"`
 }
 
 // recipeInfo exposes just enough of a recipe for the window to explain itself.
@@ -93,6 +101,7 @@ func newConsole(s *Server) *console {
 func (c *console) mount(mux *http.ServeMux) {
 	mux.HandleFunc("/api/state", loopbackOnly(c.handleState))
 	mux.HandleFunc("/api/logs", loopbackOnly(c.handleLogs))
+	mux.HandleFunc("/api/keys", loopbackOnly(c.handleKeys))
 	mux.HandleFunc("/api/login", loopbackOnly(c.handleLogin))
 	mux.HandleFunc("/api/logout", loopbackOnly(c.handleLogout))
 	mux.HandleFunc("/api/test", loopbackOnly(c.handleTest))
@@ -143,16 +152,21 @@ func (c *console) handleState(w http.ResponseWriter, r *http.Request) {
 
 	for _, route := range s.routes {
 		p := route.cfg
+		disabled, reason := s.routeState(route)
+		hasKey, source := s.platformKeyState(p)
 		row := platformState{
 			Name: p.Name, Type: p.Type, BaseURL: p.BaseURL,
 			IsWeb: p.IsWebSession(), Models: p.Models,
 			Endpoint: "http://" + s.Addr() + "/p/" + p.Name + "/v1",
 			Listen:   p.Listen, KeyHint: keyHint(p.Keys), Accounts: len(p.Accounts),
-			Strategy: p.Strategy, Enabled: !p.Disabled, Status: "ready",
+			AccountLabels: accountLabels(p),
+			HasKey:        hasKey, KeySource: source,
+			CanEditKey: !p.IsWebSession() && !p.Anonymous,
+			Strategy:   p.Strategy, Enabled: !disabled, Status: "ready",
 		}
-		if p.Disabled {
+		if disabled {
 			row.Status = "unconfigured"
-			row.StatusMsg = p.DisabledReason
+			row.StatusMsg = reason
 		}
 		if p.IsWebSession() {
 			if rec, ok := web.Known(p.Type); ok {

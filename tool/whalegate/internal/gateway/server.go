@@ -66,6 +66,10 @@ type Server struct {
 	// the configured one is taken. A desktop launch wants a window, not a
 	// dialog about a busy port.
 	allowPortFallback bool
+	// keyMu guards the per-platform "is it usable" state. Saving a key in the
+	// console flips it while requests are being served, so the flag cannot be
+	// read straight off the config struct any more.
+	keyMu sync.RWMutex
 }
 
 // platformRoute is one platform's adapter + pool + key set.
@@ -128,9 +132,10 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 }
 
 func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
-	if p.Disabled {
-		return &platformRoute{cfg: p, pool: upstream.NewPool(*p)}, nil
-	}
+	// The adapter is built even for a platform whose key is missing. A key the
+	// user pastes into the console must take effect immediately, and rebuilding
+	// the route on every save would mean locking the dispatch path; building it
+	// up front costs nothing because construction performs no I/O.
 	timeout := p.Timeout.D(10 * time.Minute)
 	doer := s.doer
 	if p.Profile != "" || p.IsWebSession() {
@@ -171,12 +176,66 @@ func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
 	if len(keys) == 0 && s.cfg.Auth.Token != "" {
 		keys = append(keys, []byte(s.cfg.Auth.Token))
 	}
-	return &platformRoute{
+	route := &platformRoute{
 		cfg:     p,
 		adapter: adapter,
 		pool:    upstream.NewPool(*p),
 		keys:    keys,
-	}, nil
+	}
+	s.applyKeyState(route)
+	return route, nil
+}
+
+// accountKeySource reports where an account's credential comes from: the config
+// file, the encrypted console store, or nowhere yet.
+func (s *Server) accountKeySource(p *config.Platform, a config.Account) string {
+	if a.APIKey != "" {
+		return "config"
+	}
+	if s.vault != nil && s.vault.HasSecret(p.Name, a.Label) {
+		return "vault"
+	}
+	return "none"
+}
+
+// applyKeyState recomputes whether a platform is usable, counting a key saved in
+// the console as configured. It is called at build time and again whenever the
+// console adds or removes a key.
+func (s *Server) applyKeyState(route *platformRoute) {
+	p := route.cfg
+	// Anonymous platforms need no credential, and a web platform's "credential"
+	// is a browser login reported separately — neither is key-gated.
+	if p.Anonymous || p.IsWebSession() {
+		return
+	}
+	usable := false
+	for _, a := range p.Accounts {
+		if s.accountKeySource(p, a) != "none" {
+			usable = true
+			break
+		}
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if usable {
+		p.Disabled = false
+		p.DisabledReason = ""
+		return
+	}
+	p.Disabled = true
+	reason := "还没有可用的 API Key：可以在控制台填入（加密保存在本机）"
+	if len(p.MissingEnv) > 0 {
+		reason += "，或先设置环境变量 " + strings.Join(p.MissingEnv, "、")
+	}
+	p.DisabledReason = reason
+}
+
+// routeState reports whether a platform may serve requests right now, and why
+// not when it may not.
+func (s *Server) routeState(route *platformRoute) (disabled bool, reason string) {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	return route.cfg.Disabled, route.cfg.DisabledReason
 }
 
 // chatAuth maps the config "auth" value onto a header name and scheme.
@@ -254,8 +313,8 @@ func (s *Server) handlePlatformRoot(w http.ResponseWriter, r *http.Request) {
 
 // dispatch handles a v1 request for one platform. path begins with "/v1/".
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platformRoute, path string) {
-	if route.cfg.Disabled {
-		writeError(w, http.StatusServiceUnavailable, "platform_unconfigured", route.cfg.DisabledReason)
+	if disabled, reason := s.routeState(route); disabled {
+		writeError(w, http.StatusServiceUnavailable, "platform_unconfigured", reason)
 		return
 	}
 	if !s.authenticate(r, route) {
@@ -308,6 +367,15 @@ func bearerToken(r *http.Request) string {
 // credentialFor turns an account into an upstream credential.
 func (s *Server) credentialFor(route *platformRoute, acct config.Account) upstream.Credential {
 	cred := upstream.Credential{APIKey: acct.APIKey, SessionRef: acct.SessionRef, ExtraHeaders: map[string]string{}}
+	// A key the user pasted into the console lives in the encrypted vault, not
+	// in config.yaml. Resolving it here (rather than at pool-build time) means
+	// saving a key takes effect on the very next request, with no restart and
+	// without the pool having to learn about mutable credentials.
+	if cred.APIKey == "" && s.vault != nil {
+		if plain, err := s.vault.LoadSecret(route.cfg.Name, acct.Label); err == nil {
+			cred.APIKey = plain
+		}
+	}
 	return cred
 }
 

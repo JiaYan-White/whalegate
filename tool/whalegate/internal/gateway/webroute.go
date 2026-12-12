@@ -61,7 +61,10 @@ func originOf(raw string) string {
 func (s *Server) openVault() error {
 	needVault := false
 	for _, p := range s.cfg.Platforms {
-		if p.IsWebSession() {
+		// A web platform keeps its cookies here; an API-key platform may have
+		// its key pasted into the console, which stores it in the same encrypted
+		// vault. Only a purely credential-free config needs no vault at all.
+		if p.IsWebSession() || !p.Anonymous {
 			needVault = true
 			break
 		}
@@ -75,7 +78,9 @@ func (s *Server) openVault() error {
 		if err != nil {
 			return fmt.Errorf("gateway: locate config dir: %w", err)
 		}
-		dir = filepath.Join(base, "whalegate", "sessions")
+		// OpenVault creates a "sessions" (and "secrets") subdirectory itself;
+		// naming the leaf here as well would nest .../sessions/sessions.
+		dir = filepath.Join(base, "whalegate")
 		s.cfg.SessionDir = dir
 	}
 	vault, err := session.OpenVault(dir, session.NewSealer())

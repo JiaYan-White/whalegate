@@ -85,6 +85,11 @@ func newTestServer(t *testing.T, cfg *config.Config) *Server {
 	t.Helper()
 	// Override the shared doer to plain http so httptest (http, not https) works
 	// without TLS; the fingerprint matters only for real upstreams.
+	// Keep the encrypted store inside the test's temp dir: a key-gated platform
+	// now opens a vault, and the default location is the real user config dir.
+	if cfg.SessionDir == "" {
+		cfg.SessionDir = t.TempDir()
+	}
 	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
 	if err != nil {
 		t.Fatalf("New: %v", err)

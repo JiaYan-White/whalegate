@@ -118,7 +118,10 @@ func TestStreamErrorTextHasCodePrefix(t *testing.T) {
 }
 
 func TestItoa(t *testing.T) {
-	for _, c := range []struct{ in int; want string }{
+	for _, c := range []struct {
+		in   int
+		want string
+	}{
 		{0, "0"}, {7, "7"}, {429, "429"}, {-3, "-3"},
 	} {
 		if got := itoa(c.in); got != c.want {
