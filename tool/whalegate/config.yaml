@@ -24,12 +24,15 @@ platforms:
   # ===========================================================================
   # 1) Kilo Gateway —— 免 key、免注册，每 IP 200 次/小时
   #    这是全县最省事的一路：不需要任何凭据，anonymous: true。
-  #    实测模型（:free 结尾，走 OpenRouter 共享池，高峰会 429）：
-  #      meta/muse-ember-1.1:free          1M 上下文
-  #      nvidia/nemotron-3-ultra-550b-a55b:free
-  #      nvidia/nemotron-3.5-lightning:free
-  #      google/gemma-4-31b-it:free
-  #      liquid/lfm-3-1.7b:free            最小最快，适合探活
+  #    下面的清单是 2026-12-12 逐个请求实测过的（:free 结尾，走共享池，
+  #    高峰会 429）。已经下线的不要再加回来：
+  #      google/gemma-4-31b-it:free        → unavailable_model
+  #      liquid/lfm-3-1.7b:free            → unavailable_model
+  #      kilo-auto/*                       → PAID_MODEL_AUTH_REQUIRED
+  #      scaledown/toolcall:free           → 必须带 tools 数组，普通对话用不了
+  #
+  #    把 models 留空（models: []）就会改成透传上游实时清单，永远不会过期，
+  #    代价是清单里会混进需要登录的付费模型。想稳定就用下面这份白名单。
   # ===========================================================================
   - name: kilo
     type: openai_chat
@@ -42,10 +45,33 @@ platforms:
       - sk-local-kilo
     models:
       - meta/muse-ember-1.1:free
+      - recursive/flint-v1.1:free
       - nvidia/nemotron-3-ultra-550b-a55b:free
       - nvidia/nemotron-3.5-lightning:free
-      - google/gemma-4-31b-it:free
-      - liquid/lfm-3-1.7b:free
+      - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+
+  # ===========================================================================
+  # 1b) Pollinations —— 完全免 key、免注册，连账号都不用
+  #     这一路和 kilo 互为备份：kilo 被限流（429）时换它。
+  #     注意路径不是标准的 /v1/chat/completions：
+  #       对话  base + /openai
+  #       模型  base + /models
+  #     它的 /models 返回的是裸数组（[{"name":"openai-fast"}]），不是
+  #     {"data":[...]}，所以这里必须显式写模型名，留空会拿不到清单。
+  # ===========================================================================
+  - name: pollinations
+    type: openai_chat
+    base_url: https://text.pollinations.ai
+    path: /openai
+    models_path: /models
+    auth: none
+    anonymous: true
+    profile: chrome_133
+    timeout: 300s
+    keys:
+      - sk-local-pollinations
+    models:
+      - openai-fast
 
   # ===========================================================================
   # 2) NVIDIA NIM —— 40 次/分钟，长期免费，注册要手机号

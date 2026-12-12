@@ -74,3 +74,21 @@ platforms:
   #       session_ref: doubao-default   # 由登录助手写入 DPAPI 后生成
   #   models:
   #     - doubao-seed-1.6
+
+  # ---- C 类：免 key 匿名上游（不用注册，直接就能跑）---------------------------
+  # pollinations：连账号都不要，最适合当第一条验证通路。
+  # 它的对话路径是 /openai、模型路径是 /models，都不是标准的 /v1/ 前缀，
+  # 所以用 path / models_path 覆盖；/models 返回裸数组，必须显式写模型名。
+  - name: pollinations
+    type: openai_chat
+    base_url: https://text.pollinations.ai
+    path: /openai
+    models_path: /models
+    auth: none
+    anonymous: true
+    profile: chrome_133
+    timeout: 300s
+    keys:
+      - sk-local-pollinations
+    models:
+      - openai-fast

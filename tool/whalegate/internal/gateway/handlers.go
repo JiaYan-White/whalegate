@@ -107,7 +107,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *
 	})
 	if err != nil {
 		s.log.Error("responses stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(err.Error())
+		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
 		flush()
 		return
 	}
@@ -120,7 +120,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *
 func (s *Server) completeResponses(w http.ResponseWriter, r *http.Request, route *platformRoute, req *ir.Request, id string) {
 	res, err := s.completeWithFailover(r.Context(), route, req)
 	if err != nil {
-		s.writeUpstreamError(w, err)
+		s.writeUpstreamError(w, route.cfg.Name, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, responses.ResponseFromItems(id, req.Model, res.Items, res.Usage, "completed"))
@@ -152,7 +152,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 	if !req.Stream {
 		res, err := s.completeWithFailover(r.Context(), route, req)
 		if err != nil {
-			s.writeUpstreamError(w, err)
+			s.writeUpstreamError(w, route.cfg.Name, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, chat.ResponseFromItems(id, req.Model, now, res.Items, res.Usage, res.Finish))
@@ -187,7 +187,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 	})
 	if err != nil {
 		s.log.Error("chat stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(err.Error())
+		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
 		flush()
 		return
 	}
@@ -213,7 +213,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 	if !req.Stream {
 		res, err := s.completeWithFailover(r.Context(), route, req)
 		if err != nil {
-			s.writeUpstreamError(w, err)
+			s.writeUpstreamError(w, route.cfg.Name, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, anthropic.ResponseFromItems(id, res.Items, res.Usage, anthropicStopReason(res.Finish)))
@@ -248,7 +248,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 	})
 	if err != nil {
 		s.log.Error("messages stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(err.Error())
+		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
 		flush()
 		return
 	}
@@ -314,7 +314,10 @@ func (s *Server) completeWithFailover(ctx context.Context, route *platformRoute,
 }
 
 // writeUpstreamError maps an upstream failure to a client-facing error.
-func (s *Server) writeUpstreamError(w http.ResponseWriter, err error) {
+//
+// platform 只用于把话说明白（"pollinations 限流了"比"upstream: status 429"有用）；
+// 具体的归类规则在 explain.go，那边有单测。
+func (s *Server) writeUpstreamError(w http.ResponseWriter, platform string, err error) {
 	// A missing or dead web login is a user-actionable state, not a gateway
 	// fault: answer 401 with a message that says what to do, so the client and
 	// the console both surface "sign in" instead of a generic 502.
@@ -330,15 +333,17 @@ func (s *Server) writeUpstreamError(w http.ResponseWriter, err error) {
 		return
 	}
 	var ue *upstream.UpstreamError
-	if errors.As(err, &ue) && ue.Status != 0 {
+	if errors.As(err, &ue) {
 		status := ue.Status
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		writeError(w, status, "upstream_error", ue.Error())
+		code, msg := explainUpstream(platform, ue)
+		writeError(w, status, code, msg)
 		return
 	}
-	writeError(w, http.StatusBadGateway, "upstream_error", err.Error())
+	code, msg := explainGeneric(err)
+	writeError(w, http.StatusBadGateway, code, msg)
 }
 
 func retryable(err error) bool {

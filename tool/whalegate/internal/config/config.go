@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +34,10 @@ type Config struct {
 	// Platforms is the list of proxied platforms.
 	Platforms []Platform `yaml:"platforms"`
 	Limits    Limits     `yaml:"limits"`
+	// UnresolvedEnv lists ${VAR} references that expanded to an empty string.
+	// Without it the only symptom of a forgotten export is "no api_key", which
+	// does not say which variable to set.
+	UnresolvedEnv []string `yaml:"-"`
 }
 
 // AuthConfig holds the gateway-wide fallback token. Each platform normally
@@ -113,6 +118,11 @@ type Platform struct {
 	// explain what is missing without preventing other platforms from starting.
 	Disabled       bool   `yaml:"-"`
 	DisabledReason string `yaml:"-"`
+
+	// MissingEnv names the ${VAR} references inside *this* platform's block that
+	// expanded to nothing. It is what turns "account has no api_key" into
+	// "export NVIDIA_API_KEY".
+	MissingEnv []string `yaml:"-"`
 }
 
 // Account is one credential inside a platform's pool.
@@ -190,10 +200,118 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
+	// Note which ${VAR} references were empty before normalize() decides what
+	// to disable, so the disabled reason can name the missing variable.
+	cfg.UnresolvedEnv = emptyEnvRefs(string(raw))
+	assignMissingEnv(&cfg, string(raw))
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// assignMissingEnv walks the raw YAML and attributes each unresolved ${VAR} to
+// the platform block it appears in. Reporting every variable on every platform
+// would be noise: what a user needs is the one their platform is waiting for.
+func assignMissingEnv(cfg *Config, raw string) {
+	if len(cfg.UnresolvedEnv) == 0 {
+		return
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return // unparsable YAML fails later with a better message
+	}
+	root := &doc
+	if len(doc.Content) > 0 {
+		root = doc.Content[0]
+	}
+	if root.Kind != yaml.MappingNode {
+		return
+	}
+	var seq *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "platforms" {
+			seq = root.Content[i+1]
+			break
+		}
+	}
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return
+	}
+	for _, item := range seq.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		name := ""
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			if item.Content[i].Value == "name" {
+				name = item.Content[i+1].Value
+				break
+			}
+		}
+		if name == "" {
+			continue
+		}
+		refs := missingRefsIn(item)
+		if len(refs) == 0 {
+			continue
+		}
+		if p := cfg.PlatformByName(name); p != nil {
+			p.MissingEnv = refs
+		}
+	}
+}
+
+// missingRefsIn collects the unresolved ${VAR} names inside one YAML subtree.
+func missingRefsIn(n *yaml.Node) []string {
+	seen := map[string]bool{}
+	var walk func(*yaml.Node)
+	walk = func(node *yaml.Node) {
+		switch node.Kind {
+		case yaml.ScalarNode:
+			for _, m := range envRef.FindAllStringSubmatch(node.Value, -1) {
+				if os.Getenv(m[1]) == "" {
+					seen[m[1]] = true
+				}
+			}
+		default:
+			for _, c := range node.Content {
+				walk(c)
+			}
+		}
+	}
+	walk(n)
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// emptyEnvRefs returns the sorted ${VAR} names that are referenced and empty.
+func emptyEnvRefs(raw string) []string {
+	seen := map[string]bool{}
+	for _, m := range envRef.FindAllStringSubmatch(raw, -1) {
+		name := m[1]
+		if os.Getenv(name) == "" && !seen[name] {
+			seen[name] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// envHint names the variables this platform is waiting for, or "" if none.
+func (p *Platform) envHint() string {
+	if len(p.MissingEnv) == 0 {
+		return ""
+	}
+	return "；还没设置环境变量：" + strings.Join(p.MissingEnv, ", ")
 }
 
 func (c *Config) normalize() error {
@@ -256,7 +374,7 @@ func (c *Config) normalize() error {
 				p.Accounts = []Account{{Label: "login-required"}}
 			} else {
 				p.Disabled = true
-				p.DisabledReason = "no account configured"
+				p.DisabledReason = "no account configured" + p.envHint()
 				p.Accounts = []Account{{Label: "unconfigured"}}
 			}
 		}
@@ -273,7 +391,7 @@ func (c *Config) normalize() error {
 			if !p.IsWebSession() && a.APIKey == "" && !p.Anonymous {
 				p.Disabled = true
 				if p.DisabledReason == "" {
-					p.DisabledReason = fmt.Sprintf("account %q has no api_key", a.Label)
+					p.DisabledReason = fmt.Sprintf("account %q has no api_key%s", a.Label, p.envHint())
 				}
 			}
 			if a.Weight == 0 {
