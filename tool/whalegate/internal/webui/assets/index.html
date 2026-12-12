@@ -107,6 +107,57 @@
     margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
   }
   .keyrow input[type=password] { flex: 1 1 220px; min-width: 160px; }
+  .keyrow .warnbox { flex: 1 1 100%; }
+  .stepnum {
+    flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--card-2); border: 1px solid var(--line); color: var(--accent);
+    font-size: 11px; display: flex; align-items: center; justify-content: center;
+  }
+  .warnbox {
+    border-left: 3px solid var(--warn); background: var(--bg-2);
+    padding: 8px 10px; border-radius: 0 8px 8px 0; margin-top: 8px;
+    color: var(--muted); font-size: 11.5px; word-break: break-word;
+  }
+  .warnbox.bad { border-left-color: var(--bad); }
+  .warnbox.ok { border-left-color: var(--ok); }
+  .pathline {
+    display: flex; gap: 8px; align-items: baseline; margin-top: 4px;
+    font: 11.5px/1.6 ui-monospace, Consolas, monospace;
+  }
+  .pathline .verb { flex: 0 0 46px; color: var(--accent); }
+  .pathline .url { flex: 1 1 auto; word-break: break-all; }
+  .pathline .what { flex: 0 0 auto; color: var(--muted); font-family: inherit; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 14px; }
+  .stat .k { color: var(--muted); font-size: 11.5px; }
+  .stat .v { font-size: 19px; font-weight: 600; margin-top: 2px; word-break: break-all; }
+  table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.tbl th {
+    text-align: left; color: var(--muted); font-weight: 500; font-size: 11px;
+    padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  table.tbl td { padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  table.tbl tr:last-child td { border-bottom: none; }
+  table.tbl tbody tr:hover td { background: var(--card-2); }
+  .ms { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .ms.g { color: var(--ok); } .ms.y { color: var(--warn); } .ms.r { color: var(--bad); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  button.chip {
+    all: unset; cursor: pointer; font: 11.5px/1.5 ui-monospace, Consolas, monospace;
+    padding: 3px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg-2);
+    word-break: break-all;
+  }
+  button.chip:hover { border-color: var(--accent); color: var(--accent); }
+  .chat { display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow: auto; }
+  .msg { padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+  .msg.u { background: var(--card-2); align-self: flex-end; max-width: 82%; }
+  .msg.a { background: var(--bg-2); border: 1px solid var(--line); }
+  .msg.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+  textarea.inp {
+    background: var(--bg-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px; font: inherit; font-size: 12px; width: 100%; resize: vertical;
+  }
+  textarea.inp:focus { outline: none; border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -119,11 +170,43 @@
 </header>
 <main>
   <nav>
-    <button data-tab="platforms" class="active">平台</button>
-    <button data-tab="usage">怎么用</button>
-    <button data-tab="logs">日志</button>
+    <button type="button" data-tab="overview" class="active">总览</button>
+    <button type="button" data-tab="platforms">平台</button>
+    <button type="button" data-tab="models">模型</button>
+    <button type="button" data-tab="playground">试聊</button>
+    <button type="button" data-tab="onboard">接入</button>
+    <button type="button" data-tab="usage">怎么用</button>
+    <button type="button" data-tab="logs">日志</button>
   </nav>
-  <section id="platforms" class="active"></section>
+  <section id="overview" class="active"></section>
+  <section id="platforms"></section>
+  <section id="models">
+    <div class="card">
+      <div class="row">
+        <div class="name" style="flex:1 1 auto">模型广场</div>
+        <input class="inp" id="modelSearch" type="search" placeholder="搜索模型…" autocomplete="off" style="min-width:220px">
+        <span class="sub" id="modelCount"></span>
+      </div>
+    </div>
+    <div id="modelList"></div>
+  </section>
+  <section id="playground">
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <select class="inp" id="pgPlatform" title="选择平台"></select>
+        <input class="inp" id="pgModel" placeholder="模型名" autocomplete="off" style="flex:1 1 240px;min-width:180px">
+        <span class="sub" id="pgHint"></span>
+      </div>
+      <div class="chat" id="pgChat"></div>
+      <textarea class="inp" id="pgInput" rows="3" placeholder="输入消息，Ctrl+Enter 发送" style="margin-top:10px"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="act primary" id="pgSend">发送</button>
+        <button class="act" id="pgClear">清空</button>
+        <span class="sub" id="pgMeta"></span>
+      </div>
+    </div>
+  </section>
+  <section id="onboard"></section>
   <section id="usage"></section>
   <section id="logs">
     <div class="card">
@@ -151,6 +234,23 @@
 const $ = (s) => document.querySelector(s);
 let state = null;
 let timer = null;
+
+// View state for the pages added on top of the original three tabs. Test
+// results live in memory only: a reload forgets them, which is honest, because
+// nothing about a past probe is guaranteed to still hold.
+let modelSearch = "";
+let pgHistory = [];
+let pgSig = "";
+const testResults = new Map();
+const testing = new Set();
+// probeResults keeps the last /v1/models answer per platform. renderOnboard
+// rebuilds its panel on every poll, so an answer that lived only in the DOM
+// would be wiped the instant it arrived.
+const probeResults = new Map();
+// testModels remembers the model the user picked for a platform's connection
+// probe. The platform list is rebuilt on every poll, so without this the
+// dropdown would jump back to the first model mid-selection.
+const testModels = new Map();
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -242,10 +342,20 @@ function keyEditor(p) {
   if (p.key_hint) {
     const hint = document.createElement("span");
     hint.className = "sub";
-    hint.textContent = "网关鉴权头: " + p.key_hint;
+    hint.textContent = "客户端鉴权头（本地 key）: " + p.key_hint;
     row.appendChild(hint);
   }
   row.appendChild(status);
+
+  // Credential separation, stated where the secret is actually typed: this box
+  // takes the UPSTREAM key, and that key must never travel to a client.
+  const note = document.createElement("div");
+  note.className = "warnbox";
+  note.id = "upstreamNote-" + p.name;
+  note.textContent = "↑ 这里填的是上游凭证（" + (p.type || "") +
+    "），只给网关用。客户端要填的是「接入」页第 4 步的本地 key；两者不要互换——" +
+    "把上游 key 发给客户端等于把钱包交出去。";
+  row.appendChild(note);
   return row;
 }
 
@@ -273,7 +383,7 @@ async function saveKey(p, accountOf, input, btn, status) {
     refresh();
   } catch (e) {
     status.className = "sub bad";
-    status.textContent = "保存失败: " + e.message;
+    status.textContent = "保存失败: " + e.message + "　建议: " + testAdvice(e.message);
   } finally {
     btn.disabled = false;
   }
@@ -310,6 +420,8 @@ function renderPlatforms() {
     root.innerHTML = '<div class="empty">没有配置任何平台</div>';
     return;
   }
+  const vw = vaultWarning();
+  if (vw) root.appendChild(vw);
   for (const p of state.platforms) {
     const card = document.createElement("div");
     card.className = "card";
@@ -326,8 +438,14 @@ function renderPlatforms() {
 
     const sub = document.createElement("div");
     sub.className = "sub";
-    sub.textContent = p.type + " · " + p.endpoint;
+    sub.textContent = p.type + " · 上游 " + (p.is_web ? "(配方内置端点)" : (p.base_url || "(未设置)"));
     left.appendChild(sub);
+
+    const cli = document.createElement("div");
+    cli.className = "sub";
+    cli.textContent = "客户端连网关: " + clientBase(p);
+    left.appendChild(cli);
+    left.appendChild(upstreamNote(p));
 
     if (p.models && p.models.length) {
       const m = document.createElement("div");
@@ -374,12 +492,32 @@ function renderPlatforms() {
       right.appendChild(out);
     }
 
+    const testWrap = document.createElement("span");
+    testWrap.className = "row";
+    if ((p.models || []).length > 1) {
+      const sel = document.createElement("select");
+      sel.className = "inp";
+      sel.id = "testModel-" + p.name;
+      sel.dataset.testModel = p.name;
+      sel.title = "选择测试用的模型";
+      for (const m of p.models) {
+        const o = document.createElement("option");
+        o.value = m;
+        o.textContent = m;
+        sel.appendChild(o);
+      }
+      sel.value = testModels.get(p.name) || p.models[0];
+      sel.onchange = () => testModels.set(p.name, sel.value);
+      testWrap.appendChild(sel);
+    }
     const test = document.createElement("button");
+    test.type = "button";
     test.className = "act";
     test.textContent = "测试";
     test.disabled = !p.enabled;
     test.onclick = () => runTest(p.name, test);
-    right.appendChild(test);
+    testWrap.appendChild(test);
+    right.appendChild(testWrap);
 
     top.appendChild(right);
     card.appendChild(top);
@@ -404,30 +542,496 @@ function renderPlatforms() {
   }
 }
 
-// gatewayBase is the URL a client points at to reach one platform through the
-// gateway. Each platform gets its own path, so switching provider means
-// switching the base URL, not the credentials.
+// ---- 接入链路：添加上游 → 测试连接 → 对外模型 → 网关 Key → 客户端配置 → 日志 ----
+
+// clientBase is the base URL a client must be pointed at to reach one platform
+// through the gateway. It comes from the server's own `endpoint` field, which is
+// built from the bound address, so it is never a guess. A platform that also
+// declares its own `listen` gets a second, dedicated form (dedicatedBase).
+function clientBase(p) {
+  if (typeof p === "string") p = (state.platforms || []).find((x) => x.name === p) || null;
+  if (p && p.endpoint) return p.endpoint;
+  if (p && p.listen) return "http://" + p.listen + "/v1";
+  return "http://" + state.listen + "/p/" + (p ? p.name : "") + "/v1";
+}
+
+// dedicatedBase is the alternate URL of a platform with its own listener. That
+// port serves the bare /v1 path with no /p/<name> prefix; both forms work at
+// once, and this one exists only when the platform declares `listen`.
+function dedicatedBase(p) {
+  return p && p.listen ? "http://" + p.listen + "/v1" : "";
+}
+
+// gatewayBase keeps the original one-argument call sites working.
 function gatewayBase(name) {
-  return "http://" + state.listen + "/p/" + name + "/v1";
+  return clientBase(name);
+}
+
+// REQUEST_PATHS is every route the gateway serves for one platform. The base
+// already ends in /v1, so a client appends only the tail. Pasting a base that
+// already carries /v1 into a client that adds its own is the classic
+// double-version mistake; this table is how the operator sees where /v1 goes.
+const REQUEST_PATHS = [
+  ["GET", "/models", "模型列表"],
+  ["POST", "/chat/completions", "OpenAI Chat（大多数客户端）"],
+  ["POST", "/responses", "OpenAI Responses（Codex / DSH）"],
+  ["POST", "/messages", "Anthropic Messages（Claude Code）"],
+];
+
+// warnLine is the small coloured note used by the setup pages.
+function warnLine(text, cls) {
+  const d = document.createElement("div");
+  d.className = "warnbox" + (cls ? " " + cls : "");
+  d.textContent = text;
+  return d;
+}
+
+// vaultWarning reports the missing local secret store. /api/state carries
+// `sealer` (the sealer name) and `session_dir`; when both are empty the machine
+// has nowhere to keep a key, so saving one is guaranteed to fail. Saying so up
+// front is better than letting every save fail one dialog at a time.
+function vaultWarning() {
+  if (state && state.sealer) return null;
+  return warnLine("本机没有可用的加密存储（无会话存储）：sealer 为空、session_dir 为空。" +
+    "在这种状态下「保存上游 Key」和浏览器登录都会失败——这是环境问题，不是 key 填错了。" +
+    "临时办法是把上游 key 写进 config.yaml 或设成环境变量。", "bad");
+}
+
+// upstreamNote describes the upstream side of a platform. /api/state does not
+// expose the per-platform `path:` / `models_path:` overrides, so this states
+// only what the page can prove: the configured base_url, and the fact that the
+// adapter's default request path itself begins with /v1.
+function upstreamNote(p) {
+  if (p.is_web) {
+    return warnLine("上游：浏览器登录型平台（" + p.type + "），端点由内置配方决定，不使用 base_url。", "");
+  }
+  const base = String(p.base_url || "").replace(/\/+$/, "");
+  const tail = p.type === "openai_responses" ? "/v1/responses"
+    : p.type === "openai_chat" ? "/v1/chat/completions"
+    : p.type === "anthropic" ? "/v1/messages" : "";
+  if (tail && /\/v1$/.test(base)) {
+    return warnLine("上游 base_url 以 /v1 结尾，而 " + p.type + " 适配器的默认请求路径是 " + tail +
+      "。若 config.yaml 里没有为这个平台设置 path: 覆盖，网关实际会请求 " + base + tail +
+      "——多了一段 /v1。把 base_url 结尾的 /v1 去掉，或用 path: 写出上游真实路径。", "bad");
+  }
+  return warnLine("上游 base_url：" + (p.base_url || "(未设置)") +
+    (tail ? "；适配器默认请求路径 " + tail + "（可用 config.yaml 的 path: 覆盖）" : ""), "");
+}
+
+// testAdvice turns an upstream error string into a next step. The gateway can
+// say what failed; only the console can say what to do about it.
+function testAdvice(msg) {
+  const m = String(msg || "").toLowerCase();
+  if (/401|403|unauthor|invalid.*key|incorrect api key|permission/.test(m)) {
+    return "上游拒绝了凭据（401/403）。确认「平台」页填的上游 API Key 属于这个平台，且环境变量已生效。";
+  }
+  if (/404|not found|unknown_path|does not exist/.test(m)) {
+    return "上游没有这个路径（404）。多半是 base_url 与适配器默认路径拼出了重复的 /v1，" +
+      "请在 config.yaml 用 path: 覆盖成上游真实路径。";
+  }
+  if (/429|rate.?limit|quota|exceed|too many/.test(m)) {
+    return "被上游限流或额度用尽（429）。换一个账号，或稍后再试。";
+  }
+  if (/timeout|deadline|context canceled|i\/o timeout/.test(m)) {
+    return "上游超时。检查网络与代理；浏览器登录型平台通常是 cookie 过期，重登一次。";
+  }
+  if (/unconfigured|no key|missing|还没有可用/.test(m)) {
+    return "这个平台还没有可用凭据。先在「平台」页粘贴上游 API Key 并保存。";
+  }
+  if (/vault|存储|sealer/.test(m)) {
+    return "本机加密存储不可用（无会话存储）。改用 config.yaml 或环境变量配置上游 key。";
+  }
+  if (/certificate|x509|tls|handshake/.test(m)) {
+    return "TLS 校验失败。可能是中间人代理或系统根证书问题。";
+  }
+  if (/dns|no such host|dial/.test(m)) {
+    return "连不上上游主机。检查 base_url 拼写与网络出口。";
+  }
+  return "先确认「平台」页该平台显示「可用」，再用第 3 步的「从网关获取模型列表」验证客户端路径。";
+}
+
+// mkBtn is the small action-button factory used by the setup pages.
+function mkBtn(text, cls, onclick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "act" + (cls ? " " + cls : "");
+  b.textContent = text;
+  if (onclick) b.onclick = onclick;
+  return b;
+}
+
+// stepCard builds one numbered step of the onboarding list.
+function stepCard(n, title, statusText, statusCls) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.step = String(n);
+  const head = document.createElement("div");
+  head.className = "row";
+  const badge = document.createElement("span");
+  badge.className = "stepnum";
+  badge.textContent = String(n);
+  const t = document.createElement("div");
+  t.className = "name";
+  t.style.flex = "1 1 auto";
+  t.textContent = title;
+  const st = document.createElement("span");
+  st.className = "sub" + (statusCls ? " " + statusCls : "");
+  st.textContent = statusText;
+  head.appendChild(badge);
+  head.appendChild(t);
+  head.appendChild(st);
+  card.appendChild(head);
+  return card;
+}
+
+// clientSnippet is the copy-paste block for one platform. It names the base
+// URL, the local key and the concrete paths, so a client can be filled in
+// without guessing where /v1 goes.
+function clientSnippet(p) {
+  const base = clientBase(p);
+  const lines = [
+    "# 平台: " + p.name + " (" + p.type + ")",
+    "Base URL: " + base,
+    "API Key : " + (p.client_key || "(该平台未设置本地 key)"),
+    "",
+    "# 请求路径（Base URL 已含 /v1，客户端不要再拼一次）",
+  ];
+  for (const item of REQUEST_PATHS) lines.push(item[0] + " " + base + item[1] + "   # " + item[2]);
+  lines.push("", "# OpenAI 兼容客户端环境变量", "OPENAI_BASE_URL=" + base, "OPENAI_API_KEY=" + (p.client_key || ""));
+  return lines.join("\n");
+}
+
+// probeModels calls the gateway's own /v1/models with the local client key.
+// This is the end-to-end check that matters: the same base URL, path and token
+// a real client will use. A failure here is a failure a client would hit.
+async function probeModels(p, btn, outId) {
+  const base = clientBase(p);
+  // Record every outcome in probeResults as well as the DOM: the panel is
+  // rebuilt on each poll, and a result kept only in the DOM disappears within
+  // a second of arriving.
+  const show = (cls, text) => {
+    probeResults.set(p.name, { cls: cls, text: text });
+    const el = document.getElementById(outId);
+    if (el) { el.className = cls; el.textContent = text; }
+  };
+  if (btn) btn.disabled = true;
+  show("warnbox", "请求 " + base + "/models …");
+  try {
+    const headers = p.client_key ? { "Authorization": "Bearer " + p.client_key } : {};
+    const r = await fetch(base + "/models", { headers: headers });
+    const body = await r.json().catch(() => null);
+    if (!r.ok) {
+      const em = (body && body.error && (body.error.message || JSON.stringify(body.error))) ||
+        (r.status + " " + r.statusText);
+      throw new Error(em);
+    }
+    const ids = (body && body.data ? body.data : []).map((m) => m.id).filter(Boolean);
+    show("warnbox ok", "✓ 网关返回 " + ids.length + " 个模型：" +
+      (ids.slice(0, 12).join(", ") || "(空列表)") + (ids.length > 12 ? " …" : ""));
+    return ids;
+  } catch (e) {
+    show("warnbox bad", "✗ " + e.message + " —— 建议：" + testAdvice(e.message));
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// renderOnboard walks the six steps that turn a fresh checkout into a working
+// client. It is a status page, not a second copy of the other tabs: each step
+// either reports what /api/state already says, or says plainly that the backend
+// has no API for it. Nothing here is invented.
+function renderOnboard() {
+  const root = $("#onboard");
+  if (!root || !state) return;
+  root.innerHTML = "";
+  const ps = state.platforms || [];
+  const enabled = ps.filter((p) => p.enabled);
+  const models = modelNames();
+
+  const intro = document.createElement("div");
+  intro.className = "card";
+  intro.id = "onboardIntro";
+  const it = document.createElement("div");
+  it.className = "name";
+  it.textContent = "接入向导 · 六步";
+  intro.appendChild(it);
+  const isub = document.createElement("div");
+  isub.className = "sub";
+  isub.style.marginTop = "6px";
+  isub.textContent = "网关对外地址 http://" + state.listen + "（控制台也在这里）。" +
+    "凭证的边界只有一句：上游 key 只留在网关里，客户端只拿本地 key。";
+  intro.appendChild(isub);
+  const vw = vaultWarning();
+  if (vw) intro.appendChild(vw);
+  root.appendChild(intro);
+
+  // 1 · 添加上游
+  const s1 = stepCard(1, "添加上游", ps.length + " 个平台 / " + enabled.length + " 个可用",
+    enabled.length ? "ok" : "warn");
+  s1.appendChild(warnLine("上游写在 config.yaml 的 platforms: 里。后端没有提供在线新增或删除平台的接口（后端未提供），" +
+    "所以这一步只做展示与校验，不会给一个存不下去的表单。", ""));
+  if (!ps.length) {
+    s1.appendChild(warnLine("还没有任何平台。请在 config.yaml 增加一个 platform，然后重启网关。", "bad"));
+  } else {
+    const tbl = document.createElement("table");
+    tbl.className = "tbl";
+    tbl.id = "onboardPlatforms";
+    const hr = document.createElement("tr");
+    for (const h of ["平台", "类型", "上游地址", "状态"]) {
+      const th = document.createElement("th");
+      th.textContent = h;
+      hr.appendChild(th);
+    }
+    const thead = document.createElement("thead");
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tb = document.createElement("tbody");
+    for (const p of ps) {
+      const tr = document.createElement("tr");
+      tr.dataset.platform = p.name;
+      const c1 = document.createElement("td");
+      c1.style.fontWeight = "600";
+      c1.textContent = p.name;
+      const c2 = document.createElement("td");
+      c2.className = "sub";
+      c2.textContent = p.type + (p.is_web ? " · 浏览器登录" : "");
+      const c3 = document.createElement("td");
+      c3.className = "sub";
+      c3.textContent = p.is_web ? "(配方内置端点)" : (p.base_url || "(未设置)");
+      const c4 = document.createElement("td");
+      c4.appendChild(tag(p.enabled ? "可用" : "未配置", p.enabled ? "ok" : "warn"));
+      tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3); tr.appendChild(c4);
+      tb.appendChild(tr);
+    }
+    tbl.appendChild(tb);
+    s1.appendChild(tbl);
+  }
+  const r1 = document.createElement("div");
+  r1.className = "row";
+  r1.style.marginTop = "8px";
+  const go1 = mkBtn("去「平台」页填上游 key", "primary", () => goTab("platforms"));
+  go1.id = "onboardGoPlatforms";
+  r1.appendChild(go1);
+  s1.appendChild(r1);
+  root.appendChild(s1);
+
+  // 2 · 测试连接
+  const s2 = stepCard(2, "测试连接", enabled.length ? "可测试 " + enabled.length + " 个" : "没有可用平台",
+    enabled.length ? "" : "warn");
+  s2.appendChild(warnLine("测试走真实上游路径（POST /api/test），会真的发一次最小请求。失败时下面直接给建议。", ""));
+  if (!enabled.length) {
+    s2.appendChild(warnLine("先完成第 1 步：给至少一个平台配好凭据。", "bad"));
+  } else {
+    for (const p of enabled) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.marginTop = "6px";
+      row.dataset.testRow = p.name;
+      const nm = document.createElement("span");
+      nm.style.minWidth = "120px";
+      nm.style.fontWeight = "600";
+      nm.textContent = p.name;
+      row.appendChild(nm);
+      const modelSel = document.createElement("select");
+      modelSel.className = "inp";
+      modelSel.dataset.testModel = p.name;
+      for (const m of (p.models || [])) {
+        const o = document.createElement("option");
+        o.value = m;
+        o.textContent = m;
+        modelSel.appendChild(o);
+      }
+      if (!(p.models || []).length) {
+        const o = document.createElement("option");
+        o.value = "";
+        o.textContent = "(透传上游默认模型)";
+        modelSel.appendChild(o);
+      }
+      modelSel.value = testModels.get(p.name) || (p.models && p.models[0]) || "";
+      modelSel.onchange = () => testModels.set(p.name, modelSel.value);
+      row.appendChild(modelSel);
+      const tb2 = mkBtn("测试", "", () => runTest(p.name, tb2, true));
+      tb2.id = "onboardTest-" + p.name;
+      tb2.disabled = testing.has(p.name);
+      row.appendChild(tb2);
+      const res = testResults.get(p.name);
+      const out = document.createElement("span");
+      out.className = "sub";
+      out.id = "onboardTestOut-" + p.name;
+      if (testing.has(p.name)) out.textContent = "测试中…";
+      else if (res && res.ok) { out.className = "sub ok"; out.textContent = "✓ " + res.ms + " ms"; }
+      else if (res) { out.className = "sub bad"; out.textContent = "✗ " + (res.error || "失败"); }
+      else out.textContent = "未测试";
+      row.appendChild(out);
+      s2.appendChild(row);
+      if (res && !res.ok) s2.appendChild(warnLine("建议：" + testAdvice(res.error), "bad"));
+    }
+  }
+  root.appendChild(s2);
+
+  // 3 · 配置对外模型
+  const s3 = stepCard(3, "配置对外模型", "共 " + models.length + " 个对外模型", models.length ? "ok" : "warn");
+  s3.appendChild(warnLine("对外模型来自 config.yaml 每个平台的 models:；留空则透传上游 /v1/models 的返回。" +
+    "后端没有提供在线编辑 models 的接口（后端未提供），这里展示现状，并直接从网关拉一次真实列表来验证。", ""));
+  if (!enabled.length) {
+    s3.appendChild(warnLine("没有可用平台，暂时没有对外模型。", "bad"));
+  } else {
+    for (const p of enabled) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.marginTop = "6px";
+      row.dataset.modelsRow = p.name;
+      const nm = document.createElement("span");
+      nm.style.minWidth = "120px";
+      nm.style.fontWeight = "600";
+      nm.textContent = p.name;
+      row.appendChild(nm);
+      const cnt = document.createElement("span");
+      cnt.className = "sub";
+      cnt.textContent = (p.models || []).length ? (p.models || []).join(", ") : "(空 · 透传上游)";
+      row.appendChild(cnt);
+      const pb = mkBtn("从网关获取模型列表", "", () => probeModels(p, pb, "onboardModelsOut-" + p.name));
+      pb.id = "onboardProbe-" + p.name;
+      row.appendChild(pb);
+      s3.appendChild(row);
+      const out = document.createElement("div");
+      out.className = "warnbox";
+      out.id = "onboardModelsOut-" + p.name;
+      const pr = probeResults.get(p.name);
+      if (pr) { out.className = pr.cls; out.textContent = pr.text; }
+      else out.textContent = "尚未验证。点上面的按钮会带着本地 key 请求 " + clientBase(p) + "/models。";
+      s3.appendChild(out);
+    }
+  }
+  root.appendChild(s3);
+
+  // 4 · 创建网关 Key
+  const s4 = stepCard(4, "创建网关 Key（客户端用）",
+    enabled.length ? "本地 key 来自 config.yaml 的 keys:" : "无", enabled.length ? "" : "warn");
+  s4.appendChild(warnLine("本地 key 是客户端连网关用的、不花钱的那个，和上游 key 完全无关。" +
+    "后端没有提供在线创建或轮换本地 key 的接口（后端未提供），要改请编辑 config.yaml 的 keys:。", ""));
+  s4.appendChild(warnLine("不要把「平台」页填的上游 key 发给任何客户端——那是要花钱的凭据。", "bad"));
+  for (const p of enabled) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.marginTop = "6px";
+    row.dataset.keyRow = p.name;
+    const nm = document.createElement("span");
+    nm.style.minWidth = "120px";
+    nm.style.fontWeight = "600";
+    nm.textContent = p.name;
+    row.appendChild(nm);
+    const code = document.createElement("code");
+    code.style.flex = "1 1 auto";
+    code.style.wordBreak = "break-all";
+    code.textContent = p.client_key || "(未设置 · 该平台不校验本地 key)";
+    row.appendChild(code);
+    const cp = mkBtn("复制", "", () => copyToClipboard(p.client_key || "", cp));
+    cp.id = "onboardCopyKey-" + p.name;
+    cp.disabled = !p.client_key;
+    row.appendChild(cp);
+    s4.appendChild(row);
+  }
+  root.appendChild(s4);
+
+  // 5 · 复制客户端配置
+  const s5 = stepCard(5, "复制客户端配置", "Base URL + 本地 key + 最终请求路径", enabled.length ? "ok" : "warn");
+  s5.appendChild(warnLine("Base URL 取自网关自己报告的地址（不是猜的），它已经包含 /v1，客户端里不要再拼一次。", ""));
+  if (!enabled.length) {
+    s5.appendChild(warnLine("没有可用平台。", "bad"));
+  } else {
+    const pick = document.createElement("select");
+    pick.className = "inp";
+    pick.id = "onboardClientPick";
+    for (const p of enabled) {
+      const o = document.createElement("option");
+      o.value = p.name;
+      o.textContent = p.name;
+      pick.appendChild(o);
+    }
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.marginTop = "6px";
+    row.appendChild(pick);
+    const cpAll = mkBtn("复制这一份客户端配置", "primary", () => {
+      const p = enabled.find((x) => x.name === pick.value) || enabled[0];
+      copyToClipboard(clientSnippet(p), cpAll);
+    });
+    cpAll.id = "onboardCopyClient";
+    row.appendChild(cpAll);
+    row.appendChild(mkBtn("去「怎么用」页", "", () => goTab("usage")));
+    s5.appendChild(row);
+
+    const box = document.createElement("div");
+    box.id = "onboardClientPreview";
+    s5.appendChild(box);
+    const paint = () => {
+      const p = enabled.find((x) => x.name === pick.value) || enabled[0];
+      box.innerHTML = "";
+      box.appendChild(fieldLine("Base URL", clientBase(p)));
+      if (dedicatedBase(p)) box.appendChild(fieldLine("专用端口 Base URL", dedicatedBase(p)));
+      box.appendChild(fieldLine("API Key", p.client_key || "(不需要)", p.client_key || ""));
+      const paths = document.createElement("div");
+      paths.style.marginTop = "8px";
+      for (const item of REQUEST_PATHS) {
+        const line = document.createElement("div");
+        line.className = "pathline";
+        const v = document.createElement("span");
+        v.className = "verb";
+        v.textContent = item[0];
+        const u = document.createElement("span");
+        u.className = "url";
+        u.textContent = clientBase(p) + item[1];
+        const w = document.createElement("span");
+        w.className = "what";
+        w.textContent = item[2];
+        line.appendChild(v); line.appendChild(u); line.appendChild(w);
+        paths.appendChild(line);
+      }
+      box.appendChild(paths);
+      const code = document.createElement("pre");
+      code.className = "log";
+      code.style.marginTop = "8px";
+      code.textContent = clientSnippet(p);
+      box.appendChild(code);
+    };
+    pick.onchange = paint;
+    paint();
+  }
+  root.appendChild(s5);
+
+  // 6 · 查看请求日志
+  const s6 = stepCard(6, "查看请求日志", "日志里有每个请求的 msg 与 attrs", "");
+  s6.appendChild(warnLine("客户端报错时先看这里：网关会把上游状态、平台名与耗时写进日志。" +
+    "注意：后端没有「记录请求/响应正文」的开关（后端未提供），所以日志里不会有 prompt 正文。", ""));
+  const r6 = document.createElement("div");
+  r6.className = "row";
+  r6.style.marginTop = "8px";
+  const go6 = mkBtn("打开日志", "primary", () => goTab("logs"));
+  go6.id = "onboardGoLogs";
+  r6.appendChild(go6);
+  s6.appendChild(r6);
+  root.appendChild(s6);
 }
 
 // copyToClipboard writes text and flashes the button. The clipboard API needs a
 // secure context; loopback http qualifies, but the fallback costs little.
 async function copyToClipboard(text, btn) {
-  const restore = btn.textContent;
+  const restore = btn ? btn.textContent : "";
   try {
     await navigator.clipboard.writeText(text);
-    btn.textContent = "已复制";
+    if (btn) btn.textContent = "已复制";
   } catch (e) {
     const ta = document.createElement("textarea");
     ta.value = text;
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); btn.textContent = "已复制"; }
-    catch (e2) { btn.textContent = "复制失败"; }
+    try { document.execCommand("copy"); if (btn) btn.textContent = "已复制"; }
+    catch (e2) { if (btn) btn.textContent = "复制失败"; }
     document.body.removeChild(ta);
   }
-  setTimeout(() => { btn.textContent = restore; }, 1200);
+  if (btn) setTimeout(() => { btn.textContent = restore; }, 1200);
 }
 
 // fieldLine renders one "label + value + 复制" row.
@@ -483,6 +1087,12 @@ function renderUsage() {
   }
   root.appendChild(how);
 
+  const credNote = document.createElement("div");
+  credNote.className = "warnbox bad";
+  credNote.id = "usageCredentialNote";
+  credNote.textContent = "凭证不要混淆：上游 key 在「平台」页填、只给网关用；客户端只复制下面的本地 key。";
+  root.appendChild(credNote);
+
   if (!enabled.length) {
     const none = document.createElement("div");
     none.className = "card empty";
@@ -514,8 +1124,28 @@ function renderUsage() {
       p.name + "\nBase URL: " + gatewayBase(p.name) + "\nAPI Key: " + localKey(p), all);
     head.appendChild(all);
     card.appendChild(head);
-    card.appendChild(fieldLine("Base URL", gatewayBase(p.name)));
+    card.appendChild(fieldLine("Base URL", clientBase(p)));
+    if (dedicatedBase(p)) card.appendChild(fieldLine("专用端口 Base URL", dedicatedBase(p)));
     card.appendChild(fieldLine("API Key", p.client_key || "(不需要)", p.client_key || ""));
+    const paths = document.createElement("div");
+    paths.style.marginTop = "8px";
+    for (const item of REQUEST_PATHS) {
+      const line = document.createElement("div");
+      line.className = "pathline";
+      const v = document.createElement("span");
+      v.className = "verb";
+      v.textContent = item[0];
+      const u = document.createElement("span");
+      u.className = "url";
+      u.textContent = clientBase(p) + item[1];
+      const w = document.createElement("span");
+      w.className = "what";
+      w.textContent = item[2];
+      line.appendChild(v); line.appendChild(u); line.appendChild(w);
+      paths.appendChild(line);
+    }
+    card.appendChild(paths);
+    card.appendChild(upstreamNote(p));
     root.appendChild(card);
   }
 
@@ -546,14 +1176,374 @@ function renderUsage() {
   root.appendChild(examples);
 }
 
+// ---- 总览 / 模型 / 试聊 ----
+
+// goTab switches pages. It is the single place that knows which page needs
+// rendering on activation, so the nav handler, the poll and the deep links all
+// agree on what "showing" a page means.
+function goTab(name) {
+  document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
+  document.querySelectorAll("section").forEach((x) => x.classList.toggle("active", x.id === name));
+  if (name === "logs") loadLogs();
+  else if (name === "usage") renderUsage();
+  else if (name === "platforms") renderPlatforms();
+  else if (name === "overview") renderOverview();
+  else if (name === "models") renderModels();
+  else if (name === "playground") fillPlatformSelect();
+  else if (name === "onboard") renderOnboard();
+}
+
+// repaintActive re-renders whatever page is on screen. The poll calls this
+// instead of a fixed page, so a background refresh never rebuilds a hidden tab
+// (and never steals focus from an input the user is typing into).
+function repaintActive() {
+  const b = document.querySelector("nav button.active");
+  goTab(b ? b.dataset.tab : "overview");
+}
+
+// latencyClass colours a probe result: fast is green, slow is amber, failed is
+// red. Same thresholds one-api uses, because operators already read those.
+function latencyClass(ms) {
+  if (!(ms > 0)) return "";
+  if (ms <= 1000) return "g";
+  if (ms <= 3000) return "y";
+  return "r";
+}
+
+function statCard(k, v) {
+  const d = document.createElement("div");
+  d.className = "stat";
+  const kk = document.createElement("div");
+  kk.className = "k";
+  kk.textContent = k;
+  const vv = document.createElement("div");
+  vv.className = "v";
+  vv.textContent = v;
+  d.appendChild(kk);
+  d.appendChild(vv);
+  return d;
+}
+
+// modelNames is the union of every enabled platform's advertised models. It is
+// what the gateway would actually serve, minus routing, so it is a fair count.
+function modelNames() {
+  const set = new Set();
+  for (const p of state.platforms || []) {
+    if (!p.enabled) continue;
+    for (const m of p.models || []) set.add(m);
+  }
+  return [...set].sort();
+}
+
+function renderOverview() {
+  const root = $("#overview");
+  if (!root || !state) return;
+  root.innerHTML = "";
+  const ps = state.platforms || [];
+  const enabled = ps.filter((p) => p.enabled);
+
+  const stats = document.createElement("div");
+  stats.className = "stats";
+  stats.appendChild(statCard("可用平台", enabled.length + " / " + ps.length));
+  stats.appendChild(statCard("可用模型", String(modelNames().length)));
+
+  const addr = document.createElement("div");
+  addr.className = "stat";
+  const ak = document.createElement("div");
+  ak.className = "k";
+  ak.textContent = "网关地址";
+  const av = document.createElement("div");
+  av.className = "v";
+  av.style.fontSize = "14px";
+  av.textContent = "http://" + state.listen;
+  const ab = document.createElement("button");
+  ab.className = "act";
+  ab.textContent = "复制";
+  ab.style.marginTop = "6px";
+  ab.onclick = () => copyToClipboard("http://" + state.listen, ab);
+  addr.appendChild(ak);
+  addr.appendChild(av);
+  addr.appendChild(ab);
+  stats.appendChild(addr);
+
+  stats.appendChild(statCard("运行时长", state.uptime || "-"));
+  stats.appendChild(statCard("会话存储", state.sealer || "无"));
+  root.appendChild(stats);
+
+  const card = document.createElement("div");
+  card.className = "card";
+  const bar = document.createElement("div");
+  bar.className = "row";
+  bar.style.marginBottom = "10px";
+  const title = document.createElement("div");
+  title.className = "name";
+  title.textContent = "平台健康";
+  title.style.flex = "1 1 auto";
+  bar.appendChild(title);
+  const testAll = document.createElement("button");
+  testAll.className = "act";
+  testAll.textContent = "测试全部可用平台";
+  testAll.disabled = !enabled.length;
+  testAll.onclick = () => testAllPlatforms(testAll);
+  bar.appendChild(testAll);
+  card.appendChild(bar);
+
+  const tbl = document.createElement("table");
+  tbl.className = "tbl";
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  for (const h of ["平台", "类型", "状态", "模型", "延迟", "操作"]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    hr.appendChild(th);
+  }
+  thead.appendChild(hr);
+  tbl.appendChild(thead);
+  const tb = document.createElement("tbody");
+  for (const p of ps) {
+    const tr = document.createElement("tr");
+    const c1 = document.createElement("td");
+    c1.style.fontWeight = "600";
+    c1.textContent = p.name;
+    tr.appendChild(c1);
+    const c2 = document.createElement("td");
+    c2.className = "sub";
+    c2.textContent = p.type;
+    tr.appendChild(c2);
+    const c3 = document.createElement("td");
+    c3.appendChild(tag(p.enabled ? "可用" : "未配置", p.enabled ? "ok" : "warn"));
+    tr.appendChild(c3);
+    const c4 = document.createElement("td");
+    c4.className = "sub";
+    c4.textContent = (p.models && p.models.length) ? String(p.models.length) : "透传";
+    tr.appendChild(c4);
+    const c5 = document.createElement("td");
+    const res = testResults.get(p.name);
+    if (testing.has(p.name)) {
+      c5.className = "ms";
+      c5.textContent = "测试中…";
+    } else if (res) {
+      c5.className = "ms " + (res.ok ? latencyClass(res.ms) : "r");
+      c5.textContent = res.ok ? res.ms + " ms" : "失败";
+      c5.title = res.ok ? (res.text || "") : (res.error || "");
+    } else {
+      c5.className = "ms";
+      c5.textContent = "未测试";
+    }
+    tr.appendChild(c5);
+    const c6 = document.createElement("td");
+    const b = document.createElement("button");
+    b.className = "act";
+    b.textContent = "测试";
+    b.disabled = !p.enabled || testing.has(p.name);
+    b.onclick = () => runTest(p.name, b, true);
+    c6.appendChild(b);
+    tr.appendChild(c6);
+    tb.appendChild(tr);
+  }
+  tbl.appendChild(tb);
+  card.appendChild(tbl);
+  root.appendChild(card);
+}
+
+// testAllPlatforms probes every enabled platform in sequence. Sequential, not
+// parallel: these are live upstream calls, and a burst is the fastest way to
+// get rate-limited by the very providers being tested.
+async function testAllPlatforms(btn) {
+  const targets = (state.platforms || []).filter((p) => p.enabled && !testing.has(p.name));
+  if (!targets.length) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  for (const p of targets) await runTest(p.name, null, true);
+  btn.textContent = old;
+  btn.disabled = false;
+  repaintActive();
+}
+
+function renderModels() {
+  const list = $("#modelList");
+  if (!list || !state) return;
+  const needle = modelSearch.trim().toLowerCase();
+  list.innerHTML = "";
+  const groups = [];
+  let total = 0;
+  for (const p of state.platforms || []) {
+    if (!p.enabled) continue;
+    const models = (p.models || []).filter((m) => !needle || m.toLowerCase().includes(needle));
+    total += models.length;
+    if (models.length) groups.push({ p: p, models: models });
+  }
+  if ($("#modelCount")) $("#modelCount").textContent = total + " 个模型";
+  if (!groups.length) {
+    const d = document.createElement("div");
+    d.className = "card empty";
+    d.textContent = needle ? "没有匹配的模型" : "还没有可用平台，先到「平台」页配置。";
+    list.appendChild(d);
+    return;
+  }
+  for (const g of groups) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const head = document.createElement("div");
+    head.className = "row";
+    head.style.marginBottom = "8px";
+    const nm = document.createElement("div");
+    nm.className = "name";
+    nm.style.flex = "1 1 auto";
+    nm.textContent = g.p.name;
+    head.appendChild(nm);
+    const cp = document.createElement("button");
+    cp.className = "act";
+    cp.textContent = "复制全部";
+    cp.onclick = () => copyToClipboard(g.models.join("\n"), cp);
+    head.appendChild(cp);
+    const use = document.createElement("button");
+    use.className = "act";
+    use.textContent = "去试聊";
+    use.onclick = () => {
+      goTab("playground");
+      $("#pgPlatform").value = g.p.name;
+      pgSyncModels();
+      if (g.models[0]) $("#pgModel").value = g.models[0];
+    };
+    head.appendChild(use);
+    card.appendChild(head);
+    const chips = document.createElement("div");
+    chips.className = "chips";
+    for (const m of g.models) {
+      const c = document.createElement("button");
+      c.className = "chip";
+      c.textContent = m;
+      c.title = "点击复制模型名";
+      c.onclick = () => copyToClipboard(m, c);
+      chips.appendChild(c);
+    }
+    card.appendChild(chips);
+    list.appendChild(card);
+  }
+}
+
+// ---- 试聊 ----
+
+// fillPlatformSelect rebuilds the dropdown only when the platform set changed.
+// Rebuilding it on every 4s poll would close an open dropdown under the cursor.
+function fillPlatformSelect() {
+  const sel = $("#pgPlatform");
+  if (!sel || !state) return;
+  const enabled = (state.platforms || []).filter((p) => p.enabled);
+  const sig = enabled.map((p) => p.name).join(",");
+  if (sig === pgSig) return;
+  pgSig = sig;
+  sel.innerHTML = "";
+  for (const p of enabled) {
+    const o = document.createElement("option");
+    o.value = p.name;
+    o.textContent = p.name;
+    sel.appendChild(o);
+  }
+  pgSyncModels();
+}
+
+function pgPlatform() {
+  const sel = $("#pgPlatform");
+  return (state.platforms || []).find((p) => p.name === sel.value) || null;
+}
+
+function pgSyncModels() {
+  const p = pgPlatform();
+  const mi = $("#pgModel");
+  if (!p) {
+    mi.value = "";
+    $("#pgHint").textContent = "没有可用平台";
+    return;
+  }
+  if (!mi.value || !(p.models || []).includes(mi.value)) mi.value = (p.models && p.models[0]) || "";
+  $("#pgHint").textContent = p.client_key ? "本地 key: " + p.client_key : "该平台无需 key";
+}
+
+function renderChat() {
+  const box = $("#pgChat");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!pgHistory.length) {
+    const d = document.createElement("div");
+    d.className = "sub";
+    d.textContent = "选一个平台和模型，发一句话试试。这里走的是真实网关路径，和外部客户端完全一样。";
+    box.appendChild(d);
+    return;
+  }
+  for (const m of pgHistory) {
+    const d = document.createElement("div");
+    d.className = "msg " + (m.role === "user" ? "u" : "a") + (m.bad ? " bad" : "");
+    d.textContent = m.content;
+    if (m.usage) {
+      const s = document.createElement("div");
+      s.className = "sub";
+      s.style.marginTop = "6px";
+      s.textContent = "tokens 入 " + (m.usage.prompt_tokens || 0) + " / 出 " + (m.usage.completion_tokens || 0);
+      d.appendChild(s);
+    }
+    box.appendChild(d);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+// sendChat talks to the gateway exactly like an external client would: same
+// /p/<name>/v1 path, same bearer token. A page that fakes a chat cannot tell
+// you whether the key works, which is the whole point of having it here.
+async function sendChat() {
+  const p = pgPlatform();
+  if (!p) return;
+  const input = $("#pgInput");
+  const text = input.value.trim();
+  if (!text) return;
+  const model = $("#pgModel").value.trim();
+  const btn = $("#pgSend");
+  const meta = $("#pgMeta");
+  btn.disabled = true;
+  meta.textContent = "请求中…";
+  pgHistory.push({ role: "user", content: text });
+  input.value = "";
+  renderChat();
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/p/" + p.name + "/v1/chat/completions", {
+      method: "POST",
+      headers: Object.assign(
+        { "Content-Type": "application/json" },
+        p.client_key ? { "Authorization": "Bearer " + p.client_key } : {}),
+      body: JSON.stringify({ model: model, messages: pgHistory.map((m) => ({ role: m.role, content: m.content })) }),
+    });
+    const body = await r.json().catch(() => null);
+    if (!r.ok) {
+      const em = body && body.error ? (body.error.message || JSON.stringify(body.error)) : r.status + " " + r.statusText;
+      pgHistory.push({ role: "assistant", content: "⚠️ " + em, bad: true });
+      meta.textContent = "";
+    } else {
+      const msg = body && body.choices && body.choices[0] ? body.choices[0].message : null;
+      const u = body && body.usage;
+      pgHistory.push({ role: "assistant", content: (msg && msg.content) || "(空回复)", usage: u });
+      const ms = Math.round(performance.now() - t0);
+      meta.textContent = ms + " ms" + (u
+        ? " · " + (u.total_tokens || 0) + " tokens（入 " + (u.prompt_tokens || 0) + " / 出 " + (u.completion_tokens || 0) + "）"
+        : "");
+    }
+  } catch (e) {
+    pgHistory.push({ role: "assistant", content: "⚠️ " + e.message, bad: true });
+    meta.textContent = "";
+  }
+  btn.disabled = false;
+  renderChat();
+}
+
 async function refresh() {
   try {
     state = await api("/api/state");
     $("#version").textContent = "v" + state.version;
     $("#listen").textContent = state.listen;
     $("#sealer").textContent = state.sealer || "无会话存储";
-    renderPlatforms();
-    if ($("#usage").classList.contains("active")) renderUsage();
+    repaintActive();
     const running = state.login && state.login.state === "running";
     clearTimeout(timer);
     timer = setTimeout(refresh, running ? 1000 : 4000);
@@ -582,19 +1572,34 @@ async function logout(name) {
   refresh();
 }
 
-async function runTest(name, btn) {
-  btn.disabled = true;
-  btn.textContent = "测试中…";
+// runTest probes one platform through the real upstream path. quiet suppresses
+// the alert, which is what "测试全部" wants: a batch that pops one dialog per
+// platform is worse than a table that just fills itself in.
+async function runTest(name, btn, quiet, model) {
+  if (testing.has(name)) return;
+  testing.add(name);
+  const old = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
   try {
-    const r = await api("/api/test?platform=" + encodeURIComponent(name), { method: "POST" });
-    btn.textContent = r.ok ? "通过" : "失败";
-    alert(r.ok
-      ? name + " 正常\n\n回复: " + (r.text || "(空)") + "\n耗时: " + r.elapsed_ms + "ms"
-      : name + " 失败\n\n" + r.error);
+    const m = model || testModels.get(name) || "";
+    const q = "/api/test?platform=" + encodeURIComponent(name) +
+      (m ? "&model=" + encodeURIComponent(m) : "");
+    const r = await api(q, { method: "POST" });
+    testResults.set(name, { ok: r.ok, ms: r.elapsed_ms, at: Date.now(),
+      text: r.text || "", error: r.error || "", model: m });
+    if (!quiet) {
+      alert(r.ok
+        ? name + " 正常\n\n回复: " + (r.text || "(空)") + "\n耗时: " + r.elapsed_ms + "ms"
+        : name + " 失败\n\n" + r.error);
+    }
   } catch (e) {
-    alert("测试失败: " + e.message);
+    testResults.set(name, { ok: false, ms: 0, at: Date.now(), error: e.message });
+    if (!quiet) alert("测试失败: " + e.message);
+  } finally {
+    testing.delete(name);
+    if (btn) { btn.textContent = old; btn.disabled = false; }
+    repaintActive();
   }
-  setTimeout(() => { btn.textContent = "测试"; btn.disabled = false; }, 1500);
 }
 
 let logRecords = [];
@@ -686,15 +1691,16 @@ function setLogAuto(on) {
 }
 
 document.querySelectorAll("nav button").forEach((b) => {
-  b.onclick = () => {
-    document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
-    document.querySelectorAll("section").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    $("#" + b.dataset.tab).classList.add("active");
-    if (b.dataset.tab === "logs") loadLogs();
-    if (b.dataset.tab === "usage") renderUsage();
-  };
+  b.onclick = () => goTab(b.dataset.tab);
 });
+$("#modelSearch").oninput = (e) => { modelSearch = e.target.value; renderModels(); };
+$("#pgPlatform").onchange = pgSyncModels;
+$("#pgSend").onclick = sendChat;
+$("#pgClear").onclick = () => { pgHistory = []; renderChat(); $("#pgMeta").textContent = ""; };
+$("#pgInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
+});
+renderChat();
 $("#refreshLogs").onclick = loadLogs;
 $("#logLevel").onchange = renderLogs;
 $("#logFilter").oninput = renderLogs;

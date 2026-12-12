@@ -86,6 +86,13 @@ func (s *Server) openVault() error {
 		if home, err := os.UserHomeDir(); err == nil {
 			candidates = append(candidates, filepath.Join(home, ".whalegate"))
 		}
+		// Last resort: beside the executable, which is also where the config
+		// usually lives. A locked-down, roaming or sandboxed profile can deny
+		// every per-user location above, and the process must still be able to
+		// store a key rather than failing outright.
+		if exe, err := os.Executable(); err == nil {
+			candidates = append(candidates, filepath.Join(filepath.Dir(exe), ".whalegate"))
+		}
 	}
 	var lastErr error
 	for _, dir := range candidates {
