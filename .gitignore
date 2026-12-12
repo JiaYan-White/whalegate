@@ -1,0 +1,22 @@
+# --- 构建与依赖缓存 ---
+# Go 的模块缓存/编译缓存跟着项目搬过来了，体积大且可重建，绝不入库。
+tool/.gopath/
+
+# --- 产物 ---
+# 二进制和发布目录都用 make release 重新生成，不占仓库体积。
+*.exe
+whalegate-release/
+toolx/
+
+# --- 本地测试痕迹 ---
+# Codex 测试 HOME：session 日志、sqlite 库、缓存，属于运行时数据。
+tool/whalegate/_codexhome/
+console-check.png
+*.log
+
+# --- 系统与编辑器 ---
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/

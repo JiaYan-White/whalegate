@@ -1,0 +1,266 @@
+package web
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"whalegate/internal/ir"
+)
+
+func TestRenderBodySubstitutes(t *testing.T) {
+	req := &ir.Request{
+		Model:        "doubao-seed",
+		Instructions: "be nice",
+		Metadata:     map[string]string{"bot_id": "bot_1"},
+		Input: []ir.Item{
+			{Kind: ir.KindMessage, Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartInputText, Text: "earlier"}}},
+			{Kind: ir.KindMessage, Role: ir.RoleAssistant, Content: []ir.Part{{Type: ir.PartOutputText, Text: "reply"}}},
+			{Kind: ir.KindMessage, Role: ir.RoleUser, Content: []ir.Part{{Type: ir.PartInputText, Text: "latest turn"}}},
+		},
+	}
+	body, err := renderBody(
+		`{"m":{{model}},"t":{{text}},"s":{{system}},"b":{{bot_id}},"c":{{conversation}}}`, req, "conv_9")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, body)
+	}
+	if got["m"] != "doubao-seed" {
+		t.Errorf("model = %q", got["m"])
+	}
+	// Only the LATEST user turn is sent: the platform keeps its own history.
+	if got["t"] != "latest turn" {
+		t.Errorf("text = %q", got["t"])
+	}
+	if got["s"] != "be nice" {
+		t.Errorf("system = %q", got["s"])
+	}
+	if got["b"] != "bot_1" || got["c"] != "conv_9" {
+		t.Errorf("bot/conv = %q/%q", got["b"], got["c"])
+	}
+}
+
+// TestRenderBodyEscapesQuotes is the injection guard: a prompt containing a quote,
+// a newline or a backslash must not be able to break the JSON skeleton. This is the
+// reason placeholders are complete JSON values rather than text spliced into a
+// string literal.
+func TestRenderBodyEscapesQuotes(t *testing.T) {
+	nasty := "he said \"hi\"\nand left \\ ; then }{"
+	req := &ir.Request{
+		Input: []ir.Item{{Kind: ir.KindMessage, Role: ir.RoleUser,
+			Content: []ir.Part{{Type: ir.PartInputText, Text: nasty}}}},
+	}
+	body, err := renderBody(`{"t":{{text}}}`, req, "")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if !json.Valid(body) {
+		t.Fatalf("body is not valid JSON: %s", body)
+	}
+	var got struct{ T string }
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.T != nasty {
+		t.Fatalf("text mangled: %q", got.T)
+	}
+}
+
+// TestOptionalPlaceholderRendersNull covers {{name?}}: an absent optional value
+// becomes JSON null so the skeleton stays valid.
+func TestOptionalPlaceholderRendersNull(t *testing.T) {
+	req := &ir.Request{Input: []ir.Item{{Kind: ir.KindMessage, Role: ir.RoleUser,
+		Content: []ir.Part{{Type: ir.PartInputText, Text: "x"}}}}}
+	body, err := renderBody(`{"b":{{bot_id?}},"t":{{text}}}`, req, "")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if !strings.Contains(string(body), `"b":null`) {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+// TestRequiredPlaceholderFails keeps a typo from silently becoming an empty string:
+// a required hole with no value is an error, not "send nothing".
+func TestRequiredPlaceholderFails(t *testing.T) {
+	req := &ir.Request{Input: []ir.Item{{Kind: ir.KindMessage, Role: ir.RoleUser,
+		Content: []ir.Part{{Type: ir.PartInputText, Text: "x"}}}}}
+	if _, err := renderBody(`{"b":{{bot_id}},"t":{{text}}}`, req, ""); err == nil {
+		t.Fatalf("expected an error for a required placeholder with no value")
+	}
+	if _, err := renderBody(`{"a":"{{nobody_home}}"}`, req, ""); err == nil {
+		t.Fatalf("expected an error for an unknown placeholder")
+	}
+	if _, err := renderBody(`{"a":{{text}}`, req, ""); err == nil {
+		t.Fatalf("expected an error for an unterminated placeholder")
+	}
+}
+
+func TestLookupPaths(t *testing.T) {
+	doc := map[string]any{
+		"data": map[string]any{
+			"items": []any{
+				map[string]any{"text": "one"},
+				map[string]any{"text": "two"},
+			},
+		},
+	}
+	if got := collectText(doc, "data.items.1.text"); got != "two" {
+		t.Fatalf("got %q", got)
+	}
+	if got := collectText(doc, "data.items"); got != "onetwo" {
+		t.Fatalf("array walk got %q", got)
+	}
+	if got := lookupString(doc, "data.missing.deep"); got != "" {
+		t.Fatalf("missing path returned %q", got)
+	}
+}
+
+// TestStreamAccumulatesResentText covers the platform that resends the whole answer
+// each frame: only the new suffix must be forwarded.
+func TestStreamAccumulatesResentText(t *testing.T) {
+	recipe := Recipe{
+		Stream:   true,
+		Response: ResponseMap{TextPath: "text", DoneMarker: "[DONE]"},
+	}
+	frames := strings.Join([]string{
+		`data: {"text":"Hel"}`,
+		"",
+		`data: {"text":"Hello"}`,
+		"",
+		`data: {"text":"Hello world"}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	sr := newStreamReader(strings.NewReader(frames), recipe)
+	var text strings.Builder
+	opened := false
+	for {
+		ev, err := sr.Next()
+		if err != nil {
+			break
+		}
+		if ev.Type == ir.EventItemAdded {
+			opened = true
+		}
+		if ev.Type == ir.EventTextDelta {
+			text.WriteString(ev.Delta)
+		}
+	}
+	if !opened {
+		t.Fatalf("no item was opened")
+	}
+	if text.String() != "Hello world" {
+		t.Fatalf("text = %q, want %q", text.String(), "Hello world")
+	}
+}
+
+// TestStreamInBandError is the important failure mode: these platforms answer 200
+// with an error body, which must not look like an empty successful answer.
+func TestStreamInBandError(t *testing.T) {
+	recipe := Recipe{
+		Stream:   true,
+		Response: ResponseMap{TextPath: "text", ErrorPath: "error.message"},
+	}
+	sr := newStreamReader(strings.NewReader(`data: {"error":{"message":"session expired"}}`+"\n"), recipe)
+	ev, err := sr.Next()
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if ev.Type != ir.EventFailed {
+		t.Fatalf("type = %q, want failed", ev.Type)
+	}
+	if !strings.Contains(ev.Error, "session expired") {
+		t.Fatalf("error = %q", ev.Error)
+	}
+}
+
+func TestStreamBareTextFragments(t *testing.T) {
+	recipe := Recipe{Stream: true, Response: ResponseMap{}}
+	sr := newStreamReader(strings.NewReader("data: Hel\ndata: lo\n"), recipe)
+	var text strings.Builder
+	for {
+		ev, err := sr.Next()
+		if err != nil {
+			break
+		}
+		if ev.Type == ir.EventTextDelta {
+			text.WriteString(ev.Delta)
+		}
+	}
+	if text.String() != "Hello" {
+		t.Fatalf("text = %q", text.String())
+	}
+}
+
+func TestDecodeJSONResponse(t *testing.T) {
+	recipe := Recipe{
+		Response: ResponseMap{
+			TextPath:                             "data.answer",
+			UsagePath:                            "usage",
+			PromptTokensPath:                     "prompt",
+			CompletionTokensPath:                 "completion",
+		},
+	}
+	items, usage, finish, err := decodeJSONResponse(
+		[]byte(`{"data":{"answer":"hi there"},"usage":{"prompt":5,"completion":7}}`), recipe)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(items) != 1 || items[0].Content[0].Text != "hi there" {
+		t.Fatalf("items = %+v", items)
+	}
+	if usage == nil || usage.InputTokens != 5 || usage.OutputTokens != 7 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if finish != ir.FinishStop {
+		t.Fatalf("finish = %q", finish)
+	}
+}
+
+func TestDecodeJSONErrorBody(t *testing.T) {
+	recipe := Recipe{Response: ResponseMap{TextPath: "text", ErrorPath: "msg"}}
+	if _, _, _, err := decodeJSONResponse([]byte(`{"msg":"quota exceeded"}`), recipe); err == nil {
+		t.Fatalf("expected an error for an in-band error body")
+	}
+}
+
+// TestConversationKeyUsesPreviousResponseId pins the locking identity: the CLIENT
+// owns the thread, so its previous_response_id is the lock key.
+func TestConversationKeyUsesPreviousResponseId(t *testing.T) {
+	if got := conversationKey(&ir.Request{PreviousResponseID: "resp_abc"}); got != "resp_abc" {
+		t.Fatalf("key = %q", got)
+	}
+	req := &ir.Request{Metadata: map[string]string{"conversation_id": "conv_1"}}
+	if got := conversationKey(req); got != "conv_1" {
+		t.Fatalf("key = %q", got)
+	}
+	if got := conversationKey(&ir.Request{}); got != "" {
+		t.Fatalf("an independent turn needs no lock, got %q", got)
+	}
+}
+
+// TestKnownRecipesRenderable proves every built-in recipe is a valid body template:
+// a shipped recipe that cannot render is a broken platform, and this catches it
+// before a user does.
+func TestKnownRecipesRenderable(t *testing.T) {
+	req := &ir.Request{
+		Model: "m",
+		Input: []ir.Item{{Kind: ir.KindMessage, Role: ir.RoleUser,
+			Content: []ir.Part{{Type: ir.PartInputText, Text: "hi"}}}},
+	}
+	for _, name := range KnownNames() {
+		r, _ := Known(name)
+		if r.ChatPath == "" || r.LoginURL == "" || len(r.CookieDomains) == 0 {
+			t.Fatalf("recipe %s is incomplete: %+v", name, r)
+		}
+		if _, err := renderBody(r.Body, req, "conv"); err != nil {
+			t.Fatalf("recipe %s body does not render: %v", name, err)
+		}
+	}
+}

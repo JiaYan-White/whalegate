@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>鲸门 Whalegate</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg-2: #111c2e;
+    --card: #16233a;
+    --card-2: #1b2b45;
+    --line: #24375a;
+    --text: #e6eefc;
+    --muted: #8aa2c4;
+    --accent: #35c2ff;
+    --ok: #3ddc97;
+    --warn: #ffc447;
+    --bad: #ff6b7a;
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f7fc; --bg-2: #eaf0f8; --card: #ffffff; --card-2: #f7fafe;
+      --line: #d8e3f2; --text: #11233d; --muted: #5d738f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 13px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px; background: var(--bg-2);
+    border-bottom: 1px solid var(--line); flex: 0 0 auto;
+  }
+  .logo { font-size: 15px; font-weight: 600; letter-spacing: .5px; }
+  .logo span { color: var(--accent); }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 99px;
+    border: 1px solid var(--line); color: var(--muted);
+  }
+  .grow { flex: 1 1 auto; }
+  main { flex: 1 1 auto; display: flex; min-height: 0; }
+  nav {
+    width: 128px; flex: 0 0 auto; padding: 10px 8px;
+    border-right: 1px solid var(--line); background: var(--bg-2);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  nav button {
+    all: unset; cursor: pointer; padding: 8px 10px; border-radius: 8px;
+    color: var(--muted); font-size: 12.5px;
+  }
+  nav button:hover { background: var(--card); color: var(--text); }
+  nav button.active { background: var(--card-2); color: var(--accent); font-weight: 600; }
+  section { flex: 1 1 auto; overflow: auto; padding: 16px; display: none; }
+  section.active { display: block; }
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px;
+  }
+  .plat { display: flex; align-items: flex-start; gap: 12px; }
+  .plat .name { font-weight: 600; font-size: 13.5px; }
+  .plat .sub { color: var(--muted); font-size: 11.5px; word-break: break-all; }
+  .tag {
+    font-size: 10.5px; padding: 1px 7px; border-radius: 99px;
+    background: var(--card-2); color: var(--muted); border: 1px solid var(--line);
+  }
+  .tag.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .tag.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+  .tag.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  button.act {
+    all: unset; cursor: pointer; font-size: 11.5px; padding: 5px 10px;
+    border-radius: 8px; border: 1px solid var(--line); background: var(--card-2);
+    color: var(--text); white-space: nowrap;
+  }
+  button.act:hover { border-color: var(--accent); color: var(--accent); }
+  button.act:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); color: #04121f; border-color: transparent; font-weight: 600; }
+  pre.log {
+    margin: 0; font: 11.5px/1.55 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; word-break: break-all; color: var(--muted);
+  }
+  .logline { display: flex; gap: 8px; }
+  .logline .lv { flex: 0 0 42px; }
+  .lv.error { color: var(--bad); } .lv.warn { color: var(--warn); } .lv.info { color: var(--ok); }
+  code.snippet {
+    display: block; background: var(--bg-2); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font: 11.5px/1.6 ui-monospace, Consolas, monospace;
+    color: var(--text); overflow-x: auto; white-space: pre;
+  }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">鲸门 <span>Whalegate</span></div>
+  <div class="pill" id="version">-</div>
+  <div class="pill" id="listen">-</div>
+  <div class="grow"></div>
+  <div class="pill" id="sealer">-</div>
+</header>
+<main>
+  <nav>
+    <button data-tab="platforms" class="active">平台</button>
+    <button data-tab="logs">日志</button>
+  </nav>
+  <section id="platforms" class="active"></section>
+  <section id="logs">
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <button class="act" id="refreshLogs">刷新</button>
+        <span class="sub" id="logCount"></span>
+      </div>
+      <pre class="log" id="logBody">…</pre>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+let state = null;
+let timer = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    let msg = r.status + " " + r.statusText;
+    try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+function tag(text, cls) {
+  const s = document.createElement("span");
+  s.className = "tag" + (cls ? " " + cls : "");
+  s.textContent = text;
+  return s;
+}
+
+function sessionTag(p) {
+  if (!p.session || !p.session.present) return tag("未登录", "warn");
+  const st = p.session;
+  if (!st.readable) return tag("无法解密", "bad");
+  if (st.expired > 0 && st.expired >= st.cookie_count) return tag("已过期", "bad");
+  return tag("已登录 · " + st.cookie_count + " cookie", "ok");
+}
+
+function renderPlatforms() {
+  const root = $("#platforms");
+  root.innerHTML = "";
+  if (!state || !state.platforms.length) {
+    root.innerHTML = '<div class="empty">没有配置任何平台</div>';
+    return;
+  }
+  for (const p of state.platforms) {
+    const card = document.createElement("div");
+    card.className = "card plat";
+
+    const left = document.createElement("div");
+    left.style.flex = "1 1 auto";
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = p.name;
+    left.appendChild(name);
+
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = p.type + " · " + p.endpoint;
+    left.appendChild(sub);
+
+    if (p.models && p.models.length) {
+      const m = document.createElement("div");
+      m.className = "sub";
+      m.textContent = "模型: " + p.models.join(", ");
+      left.appendChild(m);
+    }
+    if (p.is_web && p.recipe) {
+      const r = document.createElement("div");
+      r.className = "sub";
+      r.textContent = "登录页: " + p.recipe.login_url;
+      left.appendChild(r);
+    }
+    card.appendChild(left);
+
+    const right = document.createElement("div");
+    right.className = "row";
+    right.style.justifyContent = "flex-end";
+
+    if (!p.enabled) {
+      const unavailable = document.createElement("div");
+      unavailable.className = "sub";
+      unavailable.style.color = "#f0b35a";
+      unavailable.textContent = "未配置 · " + (p.status_message || "请配置 API Key 后重启");
+      left.appendChild(unavailable);
+      right.appendChild(tag("未配置", "warn"));
+    } else {
+      right.appendChild(tag("可用", "ok"));
+    }
+
+    if (p.is_web) {
+      right.appendChild(sessionTag(p));
+      const login = document.createElement("button");
+      login.className = "act primary";
+      login.textContent = "登录";
+      login.disabled = !!(state.login && state.login.state === "running");
+      login.onclick = () => startLogin(p.name, login);
+      right.appendChild(login);
+
+      const out = document.createElement("button");
+      out.className = "act";
+      out.textContent = "清除";
+      out.onclick = () => logout(p.name);
+      right.appendChild(out);
+    }
+
+    const test = document.createElement("button");
+    test.className = "act";
+    test.textContent = "测试";
+    test.disabled = !p.enabled;
+    test.onclick = () => runTest(p.name, test);
+    right.appendChild(test);
+
+    card.appendChild(right);
+    root.appendChild(card);
+  }
+  if (state.login) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const st = state.login.state;
+    const cls = st === "done" ? "ok" : st === "failed" ? "bad" : "warn";
+    const line = document.createElement("div");
+    line.className = "row";
+    line.appendChild(tag(state.login.platform + " · " + st, cls));
+    const span = document.createElement("span");
+    span.className = "sub";
+    span.textContent = state.login.message || "";
+    line.appendChild(span);
+    card.appendChild(line);
+    $("#platforms").appendChild(card);
+  }
+}
+
+async function refresh() {
+  try {
+    state = await api("/api/state");
+    $("#version").textContent = "v" + state.version;
+    $("#listen").textContent = state.listen;
+    $("#sealer").textContent = state.sealer || "无会话存储";
+    renderPlatforms();
+    const running = state.login && state.login.state === "running";
+    clearTimeout(timer);
+    timer = setTimeout(refresh, running ? 1000 : 4000);
+  } catch (e) {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 5000);
+  }
+}
+
+async function startLogin(name, btn) {
+  btn.disabled = true;
+  try {
+    await api("/api/login?platform=" + encodeURIComponent(name), { method: "POST" });
+  } catch (e) {
+    alert("启动登录失败: " + e.message);
+    btn.disabled = false;
+  }
+  refresh();
+}
+
+async function logout(name) {
+  if (!confirm("清除 " + name + " 的登录状态？")) return;
+  try {
+    await api("/api/logout?platform=" + encodeURIComponent(name), { method: "POST" });
+  } catch (e) { alert("清除失败: " + e.message); }
+  refresh();
+}
+
+async function runTest(name, btn) {
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const r = await api("/api/test?platform=" + encodeURIComponent(name), { method: "POST" });
+    btn.textContent = r.ok ? "通过" : "失败";
+    alert(r.ok
+      ? name + " 正常\n\n回复: " + (r.text || "(空)") + "\n耗时: " + r.elapsed_ms + "ms"
+      : name + " 失败\n\n" + r.error);
+  } catch (e) {
+    alert("测试失败: " + e.message);
+  }
+  setTimeout(() => { btn.textContent = "测试"; btn.disabled = false; }, 1500);
+}
+
+async function loadLogs() {
+  try {
+    const r = await api("/api/logs?n=300");
+    $("#logCount").textContent = r.records.length + " 行";
+    const body = $("#logBody");
+    body.innerHTML = "";
+    for (const rec of r.records) {
+      const d = document.createElement("div");
+      d.className = "logline";
+      const lv = document.createElement("span");
+      lv.className = "lv " + rec.level;
+      lv.textContent = rec.level;
+      const txt = document.createElement("span");
+      let line = rec.time.slice(11, 19) + " " + rec.msg;
+      if (rec.attrs) {
+        for (const k in rec.attrs) line += "  " + k + "=" + rec.attrs[k];
+      }
+      txt.textContent = line;
+      d.appendChild(lv); d.appendChild(txt);
+      body.appendChild(d);
+    }
+    body.scrollTop = body.scrollHeight;
+  } catch (e) {
+    $("#logBody").textContent = "读取日志失败: " + e.message;
+  }
+}
+
+document.querySelectorAll("nav button").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
+    document.querySelectorAll("section").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    $("#" + b.dataset.tab).classList.add("active");
+    if (b.dataset.tab === "logs") loadLogs();
+  };
+});
+$("#refreshLogs").onclick = loadLogs;
+refresh();
+</script>
+</body>
+</html>

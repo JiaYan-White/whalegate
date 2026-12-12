@@ -1,0 +1,76 @@
+# whalegate — local multi-platform model gateway
+#
+# One process, many platforms. Every platform keeps its own key and its own URL
+# namespace, so a client is pointed per platform:
+#
+#   Codex / DSH:  base_url = http://127.0.0.1:8787/p/<platform>/v1
+#                 api_key  = <that platform's key>
+#
+# A platform never accepts another platform's key.
+#
+# Values of the form ${ENV_NAME} are replaced from the environment at load time,
+# so real keys can live in env vars instead of this file.
+
+listen: 127.0.0.1:8787
+
+auth:
+  # Optional gateway-wide fallback token. Normally each platform sets its own
+  # `keys`; this is only used when a platform omits them.
+  token: ""
+  cors_origins:
+    - http://127.0.0.1
+    - http://localhost
+
+limits:
+  max_concurrent_streams: 64
+  max_body_bytes: 33554432   # 32 MiB
+
+platforms:
+  # ---- A 类：官方 / 兼容 Responses 接口，带真实 key --------------------------
+  - name: openai
+    type: openai_responses
+    base_url: https://api.openai.com
+    profile: chrome_133
+    timeout: 600s
+    # 这个平台自己的本地 key（客户端用这个连网关），不是上游真 key。
+    keys:
+      - sk-local-openai-please-change
+    # 上游账号池：可以放多个付费 key，失败自动切换。
+    accounts:
+      - label: main
+        api_key: ${OPENAI_API_KEY}
+        weight: 2
+      # - label: backup
+      #   api_key: ${OPENAI_API_KEY_BACKUP}
+    strategy: round_robin
+    models:
+      - gpt-5.6-sol
+      - gpt-5.1-codex
+
+  # ---- 另一路 A 类：Anthropic 官方 -------------------------------------------
+  - name: claude
+    type: anthropic
+    base_url: https://api.anthropic.com
+    profile: chrome_133
+    timeout: 600s
+    keys:
+      - sk-local-claude-please-change
+    accounts:
+      - label: main
+        api_key: ${ANTHROPIC_API_KEY}
+    strategy: failover
+    models:
+      - claude-sonnet-4-5
+      - claude-opus-4-1
+
+  # ---- B 类：网页会话（P2 实现，现在配置就会在启动时报错，故意留示例注释）----
+  # - name: doubao
+  #   type: doubao_web
+  #   profile: chrome_133
+  #   keys:
+  #     - sk-local-doubao-please-change
+  #   accounts:
+  #     - label: acct1
+  #       session_ref: doubao-default   # 由登录助手写入 DPAPI 后生成
+  #   models:
+  #     - doubao-seed-1.6

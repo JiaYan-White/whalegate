@@ -1,0 +1,432 @@
+// Package gateway wires configuration, upstream adapters and the HTTP surface
+// together.
+//
+// URL layout (per the "separate platforms, separate keys" decision):
+//
+//	POST /p/<platform>/v1/responses        OpenAI Responses (ChatGPT/Codex)
+//	POST /p/<platform>/v1/messages         Anthropic Messages (DSH, Claude Code)
+//	POST /p/<platform>/v1/chat/completions OpenAI Chat Completions
+//	GET  /p/<platform>/v1/models           model list for that platform
+//	GET  /healthz                          liveness
+//
+// A platform may ALSO be given a dedicated listener (config: listen), in which
+// case the same routes are served at /v1/... on that port with no /p/ prefix.
+// Each platform accepts only its own keys; a key from platform A never
+// authenticates platform B.
+package gateway
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"whalegate/internal/config"
+	"whalegate/internal/ir"
+	"whalegate/internal/logbuf"
+	"whalegate/internal/protocol/anthropic"
+	"whalegate/internal/protocol/responses"
+	"whalegate/internal/session"
+	"whalegate/internal/upstream"
+	"whalegate/internal/webui"
+)
+
+// Server is the runtime gateway.
+type Server struct {
+	cfg     *config.Config
+	log     *slog.Logger
+	doer    upstream.HTTPDoer
+	sem     chan struct{}
+	routes  []*platformRoute
+	byName  map[string]*platformRoute
+	servers []*http.Server
+	// vault holds encrypted web-session cookies; nil when no platform needs it
+	// or the store could not be opened (in which case web platforms report
+	// "needs login" instead of crashing the whole process).
+	vault *session.Vault
+	// logbuf keeps recent log lines for the console window.
+	logbuf *logbuf.Buffer
+	// version is reported by the console and /healthz.
+	version string
+	// console serves the local management API.
+	console *console
+	// addr is the address the main listener actually bound to. It differs from
+	// cfg.Listen when the configured port was busy and a fallback was taken, so
+	// the console URL must be built from this, not from the config.
+	addr string
+	// errCh carries a fatal listener error to whoever is waiting.
+	errCh chan error
+	// allowPortFallback lets Start move to a free port instead of failing when
+	// the configured one is taken. A desktop launch wants a window, not a
+	// dialog about a busy port.
+	allowPortFallback bool
+}
+
+// platformRoute is one platform's adapter + pool + key set.
+type platformRoute struct {
+	cfg     *config.Platform
+	adapter upstream.Adapter
+	pool    *upstream.Pool
+	keys    [][]byte
+}
+
+// New builds a server from config. It constructs one adapter per platform.
+// version is reported by the console and /healthz; it is passed in rather than
+// read from the package variable so a caller (tests, plugins) can label itself.
+func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if version == "" {
+		version = Version
+	}
+	// Route the logger through the ring buffer: a windowed build has no terminal,
+	// so a line that only reaches stderr is a line the user can never read.
+	buf := logbuf.New(600)
+	if _, already := log.Handler().(*logbuf.Handler); !already {
+		log = slog.New(logbuf.NewHandler(log.Handler(), buf))
+	}
+	// One shared doer keeps the connection pool warm across platforms. A single
+	// Chrome fingerprint is enough for the API-key platforms; web-session
+	// platforms get their own per-account clients later (P2) because cookies
+	// must not be mixed across fingerprints.
+	doer, err := upstream.NewClient("chrome_133", 5*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: build http client: %w", err)
+	}
+	s := &Server{
+		cfg:     cfg,
+		log:     log,
+		doer:    doer,
+		sem:     make(chan struct{}, cfg.Limits.MaxConcurrentStreams),
+		byName:  map[string]*platformRoute{},
+		logbuf:  buf,
+		version: version,
+	}
+	s.console = newConsole(s)
+	if err := s.openVault(); err != nil {
+		// A broken vault must not stop the API-key platforms from working: the
+		// web platforms degrade to "needs login" and everything else runs.
+		log.Warn("session store unavailable", "err", err)
+	}
+	for i := range cfg.Platforms {
+		p := &cfg.Platforms[i]
+		route, err := s.buildRoute(p)
+		if err != nil {
+			return nil, err
+		}
+		s.routes = append(s.routes, route)
+		s.byName[p.Name] = route
+	}
+	return s, nil
+}
+
+func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
+	if p.Disabled {
+		return &platformRoute{cfg: p, pool: upstream.NewPool(*p)}, nil
+	}
+	timeout := p.Timeout.D(10 * time.Minute)
+	doer := s.doer
+	if p.Profile != "" || p.IsWebSession() {
+		d, err := upstream.NewClient(p.Profile, timeout)
+		if err != nil {
+			return nil, fmt.Errorf("gateway: platform %q tls client: %w", p.Name, err)
+		}
+		doer = d
+	}
+	var adapter upstream.Adapter
+	switch p.Type {
+	case "openai_responses":
+		adapter = &upstream.ResponsesAdapter{
+			BaseURL: p.BaseURL, Doer: doer, Headers: p.Headers,
+			Path: p.Path, ModelsPath: p.ModelsPath,
+		}
+	case "anthropic":
+		adapter = &upstream.AnthropicAdapter{BaseURL: p.BaseURL, Doer: doer, Headers: p.Headers}
+	case "openai_chat":
+		authHeader, authScheme := chatAuth(p.Auth)
+		adapter = &upstream.ChatAdapter{
+			BaseURL: p.BaseURL, Doer: doer, Headers: p.Headers,
+			Path: p.Path, ModelsPath: p.ModelsPath,
+			AuthHeader: authHeader, AuthScheme: authScheme,
+		}
+	default:
+		// Anything left is a web-session platform, driven by a recipe.
+		wa, err := s.buildWebAdapter(p, doer)
+		if err != nil {
+			return nil, err
+		}
+		adapter = wa
+	}
+	var keys [][]byte
+	for _, k := range p.Keys {
+		keys = append(keys, []byte(k))
+	}
+	if len(keys) == 0 && s.cfg.Auth.Token != "" {
+		keys = append(keys, []byte(s.cfg.Auth.Token))
+	}
+	return &platformRoute{
+		cfg:     p,
+		adapter: adapter,
+		pool:    upstream.NewPool(*p),
+		keys:    keys,
+	}, nil
+}
+
+// chatAuth maps the config "auth" value onto a header name and scheme.
+func chatAuth(mode string) (header, scheme string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "none", "anonymous":
+		return "none", ""
+	case "x-api-key":
+		return "x-api-key", ""
+	case "bearer", "":
+		return "", "Bearer "
+	default:
+		return "", "Bearer "
+	}
+}
+
+// Handler returns the root handler for the shared listener.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	// Console API first: these paths must not fall through to the platform
+	// router, which would answer them with a 404 about a missing /p/ segment.
+	s.console.mount(mux)
+	// The console page is embedded in the binary: one executable, no assets to
+	// lose beside it.
+	mux.Handle("/console/", webui.Handler())
+	mux.HandleFunc("/console", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/console/", http.StatusFound)
+	})
+	mux.HandleFunc("/", s.handlePlatformRoot)
+	return withCORS(s.cfg.Auth.CORSOrigins, mux)
+}
+
+// DedicatedHandler returns the handler for a platform with its own listener.
+func (s *Server) DedicatedHandler(route *platformRoute) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		s.dispatch(w, r, route, r.URL.Path)
+	})
+	return withCORS(s.cfg.Auth.CORSOrigins, mux)
+}
+
+// handlePlatformRoot routes /p/<name>/v1/...
+func (s *Server) handlePlatformRoot(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if !strings.HasPrefix(path, "/p/") {
+		writeError(w, http.StatusNotFound, "unknown_path", "not found")
+		return
+	}
+	rest := strings.TrimPrefix(path, "/p/")
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		writeError(w, http.StatusNotFound, "unknown_path", "missing /v1 segment")
+		return
+	}
+	name := rest[:slash]
+	route, ok := s.byName[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown_platform", fmt.Sprintf("no platform named %q", name))
+		return
+	}
+	p := rest[slash:] // "/v1/..."
+	if !strings.HasPrefix(p, "/v1/") {
+		writeError(w, http.StatusNotFound, "unknown_path", "expected /v1/...")
+		return
+	}
+	s.dispatch(w, r, route, p)
+}
+
+// dispatch handles a v1 request for one platform. path begins with "/v1/".
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platformRoute, path string) {
+	if route.cfg.Disabled {
+		writeError(w, http.StatusServiceUnavailable, "platform_unconfigured", route.cfg.DisabledReason)
+		return
+	}
+	if !s.authenticate(r, route) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key for this platform")
+		return
+	}
+	switch {
+	case path == "/v1/models" && r.Method == http.MethodGet:
+		s.handleModels(w, r, route)
+	case path == "/v1/responses" && r.Method == http.MethodPost:
+		s.handleResponses(w, r, route)
+	case path == "/v1/messages" && r.Method == http.MethodPost:
+		s.handleMessages(w, r, route)
+	case path == "/v1/chat/completions" && r.Method == http.MethodPost:
+		s.handleChatCompletions(w, r, route)
+	default:
+		writeError(w, http.StatusNotFound, "unknown_path", "not found")
+	}
+}
+
+// authenticate checks the bearer token (or x-api-key) against the platform keys.
+func (s *Server) authenticate(r *http.Request, route *platformRoute) bool {
+	if len(route.keys) == 0 {
+		return true
+	}
+	token := bearerToken(r)
+	if token == "" {
+		return false
+	}
+	b := []byte(token)
+	for _, k := range route.keys {
+		if subtle.ConstantTimeCompare(b, k) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func bearerToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	if h := r.Header.Get("x-api-key"); h != "" {
+		return h
+	}
+	return ""
+}
+
+// credentialFor turns an account into an upstream credential.
+func (s *Server) credentialFor(route *platformRoute, acct config.Account) upstream.Credential {
+	cred := upstream.Credential{APIKey: acct.APIKey, SessionRef: acct.SessionRef, ExtraHeaders: map[string]string{}}
+	return cred
+}
+
+// acquireStreamSlot enforces the global concurrency cap.
+func (s *Server) acquireStreamSlot(ctx context.Context) bool {
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) releaseStreamSlot() { <-s.sem }
+
+// shutdown gracefully stops every listener this server owns.
+func (s *Server) Shutdown(ctx context.Context) error {
+	var mu sync.Mutex
+	var firstErr error
+	for _, srv := range s.servers {
+		if err := srv.Shutdown(ctx); err != nil {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+		}
+	}
+	return firstErr
+}
+
+// Listen starts every listener and blocks until ctx is cancelled.
+func (s *Server) Listen(ctx context.Context) error {
+	if err := s.Start(); err != nil {
+		return err
+	}
+	return s.Wait(ctx)
+}
+
+// Start binds every listener and returns once they are served.
+//
+// Listen is Start plus the wait; a desktop launch needs the split because the
+// window only opens after the port is known, and the port is known only after
+// binding.
+func (s *Server) Start() error {
+	ln, err := s.listenMain()
+	if err != nil {
+		return err
+	}
+	s.addr = ln.Addr().String()
+	main := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	s.servers = append(s.servers, main)
+	errCh := make(chan error, len(s.routes)+1)
+	s.errCh = errCh
+
+	go func() {
+		s.log.Info("listening", "addr", s.addr, "platforms", len(s.routes))
+		if err := main.Serve(ln); err != nil && err != http.ErrServerClosed {
+			errCh <- fmt.Errorf("gateway: listen %s: %w", s.addr, err)
+		}
+	}()
+
+	for _, route := range s.routes {
+		if route.cfg.Listen == "" {
+			continue
+		}
+		ln, err := net.Listen("tcp", route.cfg.Listen)
+		if err != nil {
+			return fmt.Errorf("gateway: platform %q listen %s: %w", route.cfg.Name, route.cfg.Listen, err)
+		}
+		srv := &http.Server{Handler: s.DedicatedHandler(route), ReadHeaderTimeout: 15 * time.Second}
+		s.servers = append(s.servers, srv)
+		go func(name string, srv *http.Server) {
+			s.log.Info("listening (dedicated)", "platform", name, "addr", srv.Addr)
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("gateway: platform %s: %w", name, err)
+			}
+		}(route.cfg.Name, srv)
+	}
+	return nil
+}
+
+// json helpers -------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(responses.ErrorEnvelope{Error: responses.APIError{Code: code, Message: msg}})
+}
+
+func withCORS(origins []string, next http.Handler) http.Handler {
+	allow := map[string]bool{}
+	for _, o := range origins {
+		allow[o] = true
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && allow[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-api-key")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+var _ = anthropic.Request{}
+var _ = ir.FinishStop
