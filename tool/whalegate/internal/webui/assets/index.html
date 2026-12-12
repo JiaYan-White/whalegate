@@ -94,6 +94,19 @@
   }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+  input.inp, select.inp {
+    background: var(--bg-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 11.5px;
+  }
+  input.inp:focus, select.inp:focus { outline: none; border-color: var(--accent); }
+  input.inp::placeholder { color: var(--muted); }
+  .sub.ok { color: var(--ok); }
+  .sub.bad { color: var(--bad); }
+  .keyrow {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
+  }
+  .keyrow input[type=password] { flex: 1 1 220px; min-width: 160px; }
 </style>
 </head>
 <body>
@@ -114,6 +127,18 @@
     <div class="card">
       <div class="row" style="margin-bottom:10px">
         <button class="act" id="refreshLogs">刷新</button>
+        <select class="inp" id="logLevel" title="按级别筛选">
+          <option value="">全部级别</option>
+          <option value="error">error</option>
+          <option value="warn">warn</option>
+          <option value="info">info</option>
+          <option value="debug">debug</option>
+        </select>
+        <input class="inp" id="logFilter" type="search" placeholder="搜索关键字…" autocomplete="off">
+        <label class="sub" style="display:flex;align-items:center;gap:5px">
+          <input type="checkbox" id="logAuto"> 自动刷新 (2s)
+        </label>
+        <button class="act" id="copyLogs">复制</button>
         <span class="sub" id="logCount"></span>
       </div>
       <pre class="log" id="logBody">…</pre>
@@ -150,8 +175,134 @@ function sessionTag(p) {
   return tag("已登录 · " + st.cookie_count + " cookie", "ok");
 }
 
+// keyDrafts remembers what the user has typed but not saved yet. The platform
+// list is rebuilt on every poll, so without this the input would be wiped mid
+// keystroke.
+const keyDrafts = new Map();
+
+function keySourceText(p) {
+  if (!p.has_key) return "未配置";
+  return p.key_source === "config" ? "已配置（来自 config.yaml）" : "已配置（加密保存在本机）";
+}
+
+// keyEditor is the row that lets the user paste a key for one platform.
+function keyEditor(p) {
+  const row = document.createElement("div");
+  row.className = "keyrow";
+
+  const labels = p.account_labels || [];
+  let accountSel = null;
+  if (labels.length > 1) {
+    accountSel = document.createElement("select");
+    accountSel.className = "inp";
+    accountSel.title = "选择账号";
+    for (const l of labels) {
+      const o = document.createElement("option");
+      o.value = l;
+      o.textContent = l;
+      accountSel.appendChild(o);
+    }
+    row.appendChild(accountSel);
+  }
+  const accountOf = () => (accountSel ? accountSel.value : (labels[0] || ""));
+
+  const input = document.createElement("input");
+  input.type = "password";
+  input.className = "inp";
+  input.placeholder = p.has_key ? "粘贴新 key 以覆盖" : "粘贴 API Key";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.dataset.keyInput = p.name;
+  input.value = keyDrafts.get(p.name) || "";
+  input.oninput = () => keyDrafts.set(p.name, input.value);
+  row.appendChild(input);
+
+  const status = document.createElement("span");
+  status.className = "sub" + (p.has_key ? " ok" : "");
+  // The card header already carries a 可用/未配置 tag, so stay quiet until
+  // there is something to say: where the key came from, or a save result.
+  status.textContent = p.has_key ? keySourceText(p) : "";
+
+  const save = document.createElement("button");
+  save.className = "act primary";
+  save.textContent = "保存";
+  save.onclick = () => saveKey(p, accountOf, input, save, status);
+  row.appendChild(save);
+
+  if (p.has_key && p.key_source === "vault") {
+    const clear = document.createElement("button");
+    clear.className = "act";
+    clear.textContent = "清除";
+    clear.onclick = () => clearKey(p, accountOf, input, clear, status);
+    row.appendChild(clear);
+  }
+
+  if (p.key_hint) {
+    const hint = document.createElement("span");
+    hint.className = "sub";
+    hint.textContent = "网关鉴权头: " + p.key_hint;
+    row.appendChild(hint);
+  }
+  row.appendChild(status);
+  return row;
+}
+
+async function saveKey(p, accountOf, input, btn, status) {
+  const value = input.value.trim();
+  if (!value) {
+    status.className = "sub bad";
+    status.textContent = "请先粘贴 API Key";
+    return;
+  }
+  btn.disabled = true;
+  status.className = "sub";
+  status.textContent = "保存中…";
+  try {
+    await api("/api/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: p.name, account: accountOf(), api_key: value }),
+    });
+    // Never leave the secret in the DOM once it is stored.
+    input.value = "";
+    keyDrafts.delete(p.name);
+    status.className = "sub ok";
+    status.textContent = "已保存，下一个请求立即生效";
+    refresh();
+  } catch (e) {
+    status.className = "sub bad";
+    status.textContent = "保存失败: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearKey(p, accountOf, input, btn, status) {
+  const account = accountOf();
+  if (!confirm("清除 " + p.name + (account ? " / " + account : "") + " 保存在本机的 API Key？")) return;
+  btn.disabled = true;
+  try {
+    await api("/api/keys?platform=" + encodeURIComponent(p.name) +
+      "&account=" + encodeURIComponent(account), { method: "DELETE" });
+    input.value = "";
+    keyDrafts.delete(p.name);
+    status.className = "sub";
+    status.textContent = "已清除";
+    refresh();
+  } catch (e) {
+    status.className = "sub bad";
+    status.textContent = "清除失败: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function renderPlatforms() {
   const root = $("#platforms");
+  // A poll must not tear down an input the user is typing into; the draft map
+  // restores the text, but the caret would jump. Defer until it loses focus.
+  const active = document.activeElement;
+  if (active && active.dataset && active.dataset.keyInput) return;
   root.innerHTML = "";
   if (!state || !state.platforms.length) {
     root.innerHTML = '<div class="empty">没有配置任何平台</div>';
@@ -159,7 +310,10 @@ function renderPlatforms() {
   }
   for (const p of state.platforms) {
     const card = document.createElement("div");
-    card.className = "card plat";
+    card.className = "card";
+
+    const top = document.createElement("div");
+    top.className = "plat";
 
     const left = document.createElement("div");
     left.style.flex = "1 1 auto";
@@ -185,7 +339,7 @@ function renderPlatforms() {
       r.textContent = "登录页: " + p.recipe.login_url;
       left.appendChild(r);
     }
-    card.appendChild(left);
+    top.appendChild(left);
 
     const right = document.createElement("div");
     right.className = "row";
@@ -195,7 +349,7 @@ function renderPlatforms() {
       const unavailable = document.createElement("div");
       unavailable.className = "sub";
       unavailable.style.color = "#f0b35a";
-      unavailable.textContent = "未配置 · " + (p.status_message || "请配置 API Key 后重启");
+      unavailable.textContent = "未配置 · " + (p.status_message || "请填入 API Key");
       left.appendChild(unavailable);
       right.appendChild(tag("未配置", "warn"));
     } else {
@@ -225,7 +379,10 @@ function renderPlatforms() {
     test.onclick = () => runTest(p.name, test);
     right.appendChild(test);
 
-    card.appendChild(right);
+    top.appendChild(right);
+    card.appendChild(top);
+
+    if (p.can_edit_key) card.appendChild(keyEditor(p));
     root.appendChild(card);
   }
   if (state.login) {
@@ -295,31 +452,92 @@ async function runTest(name, btn) {
   setTimeout(() => { btn.textContent = "测试"; btn.disabled = false; }, 1500);
 }
 
+let logRecords = [];
+let logTimer = null;
+
+function logLineText(rec) {
+  let line = rec.time.slice(11, 19) + " " + rec.msg;
+  if (rec.attrs) {
+    for (const k in rec.attrs) line += "  " + k + "=" + rec.attrs[k];
+  }
+  return line;
+}
+
+// visibleLogs applies the level and keyword filters to the last fetch.
+function visibleLogs() {
+  const level = $("#logLevel").value;
+  const needle = $("#logFilter").value.trim().toLowerCase();
+  return logRecords.filter((rec) => {
+    if (level && rec.level !== level) return false;
+    if (!needle) return true;
+    return (logLineText(rec) + " " + rec.level).toLowerCase().includes(needle);
+  });
+}
+
+function renderLogs() {
+  const body = $("#logBody");
+  const rows = visibleLogs();
+  body.innerHTML = "";
+  if (!rows.length) {
+    body.textContent = logRecords.length ? "没有匹配的日志行" : "暂无日志";
+    $("#logCount").textContent = logRecords.length ? rows.length + " / " + logRecords.length + " 行" : "0 行";
+    return;
+  }
+  for (const rec of rows) {
+    const d = document.createElement("div");
+    d.className = "logline";
+    const lv = document.createElement("span");
+    lv.className = "lv " + rec.level;
+    lv.textContent = rec.level;
+    const txt = document.createElement("span");
+    txt.textContent = logLineText(rec);
+    d.appendChild(lv); d.appendChild(txt);
+    body.appendChild(d);
+  }
+  $("#logCount").textContent = rows.length + " / " + logRecords.length + " 行";
+  body.scrollTop = body.scrollHeight;
+}
+
 async function loadLogs() {
   try {
     const r = await api("/api/logs?n=300");
-    $("#logCount").textContent = r.records.length + " 行";
-    const body = $("#logBody");
-    body.innerHTML = "";
-    for (const rec of r.records) {
-      const d = document.createElement("div");
-      d.className = "logline";
-      const lv = document.createElement("span");
-      lv.className = "lv " + rec.level;
-      lv.textContent = rec.level;
-      const txt = document.createElement("span");
-      let line = rec.time.slice(11, 19) + " " + rec.msg;
-      if (rec.attrs) {
-        for (const k in rec.attrs) line += "  " + k + "=" + rec.attrs[k];
-      }
-      txt.textContent = line;
-      d.appendChild(lv); d.appendChild(txt);
-      body.appendChild(d);
-    }
-    body.scrollTop = body.scrollHeight;
+    logRecords = r.records || [];
+    renderLogs();
   } catch (e) {
     $("#logBody").textContent = "读取日志失败: " + e.message;
   }
+}
+
+async function copyLogs(btn) {
+  const text = visibleLogs().map(logLineText).join("\n");
+  if (!text) {
+    btn.textContent = "没有可复制的内容";
+    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "已复制";
+  } catch (e) {
+    // The clipboard API needs a secure context; this page is plain http on
+    // loopback, which browsers do treat as secure, but a fallback costs little.
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); btn.textContent = "已复制"; }
+    catch (e2) { btn.textContent = "复制失败"; }
+    document.body.removeChild(ta);
+  }
+  setTimeout(() => { btn.textContent = "复制"; }, 1200);
+}
+
+// setLogAuto toggles the 2s poll. It is off by default: a log view that keeps
+// moving while you read it is worse than one you refresh yourself.
+function setLogAuto(on) {
+  clearInterval(logTimer);
+  logTimer = null;
+  if (on) logTimer = setInterval(loadLogs, 2000);
 }
 
 document.querySelectorAll("nav button").forEach((b) => {
@@ -332,6 +550,10 @@ document.querySelectorAll("nav button").forEach((b) => {
   };
 });
 $("#refreshLogs").onclick = loadLogs;
+$("#logLevel").onchange = renderLogs;
+$("#logFilter").oninput = renderLogs;
+$("#copyLogs").onclick = (e) => copyLogs(e.target);
+$("#logAuto").onchange = (e) => setLogAuto(e.target.checked);
 refresh();
 </script>
 </body>

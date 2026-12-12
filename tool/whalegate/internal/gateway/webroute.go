@@ -72,24 +72,34 @@ func (s *Server) openVault() error {
 	if !needVault {
 		return nil
 	}
-	dir := s.cfg.SessionDir
-	if dir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			return fmt.Errorf("gateway: locate config dir: %w", err)
+	// An explicit session_dir wins; otherwise try the usual per-user locations
+	// in order. A machine where %AppData% is read-only (locked-down or roaming
+	// profile) must still be able to store a key, so the last candidate sits
+	// beside the config file rather than failing outright.
+	candidates := []string{}
+	if s.cfg.SessionDir != "" {
+		candidates = append(candidates, s.cfg.SessionDir)
+	} else {
+		if base, err := os.UserConfigDir(); err == nil {
+			candidates = append(candidates, filepath.Join(base, "whalegate"))
 		}
-		// OpenVault creates a "sessions" (and "secrets") subdirectory itself;
-		// naming the leaf here as well would nest .../sessions/sessions.
-		dir = filepath.Join(base, "whalegate")
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, ".whalegate"))
+		}
+	}
+	var lastErr error
+	for _, dir := range candidates {
+		vault, err := session.OpenVault(dir, session.NewSealer())
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s.vault = vault
 		s.cfg.SessionDir = dir
+		s.log.Info("session store ready", "dir", dir, "sealer", vault.SealerName())
+		return nil
 	}
-	vault, err := session.OpenVault(dir, session.NewSealer())
-	if err != nil {
-		return err
-	}
-	s.vault = vault
-	s.log.Info("session store ready", "dir", dir, "sealer", vault.SealerName())
-	return nil
+	return fmt.Errorf("gateway: no writable session store in %d locations: %w", len(candidates), lastErr)
 }
 
 // Vault exposes the cookie store (nil when no web platform is configured).
