@@ -64,7 +64,12 @@ type platformState struct {
 	Endpoint string   `json:"endpoint"`
 	Listen   string   `json:"listen,omitempty"`
 	KeyHint  string   `json:"key_hint"`
-	Accounts int      `json:"accounts"`
+	// ClientKey is the local key a client presents to reach this platform
+	// through the gateway. It is not an upstream credential — it is a local
+	// access token the user set in config.yaml — so the console may show it and
+	// offer a copy-paste setup line. The upstream key is never sent to the page.
+	ClientKey string `json:"client_key,omitempty"`
+	Accounts  int    `json:"accounts"`
 	// AccountLabels names the accounts so the console can offer a picker when a
 	// platform has more than one credential.
 	AccountLabels []string `json:"account_labels,omitempty"`
@@ -133,6 +138,15 @@ func lastColon(s string) int {
 	return -1
 }
 
+// firstKey returns the local key a client must present, or "" when the platform
+// takes anonymous requests and no key is needed.
+func firstKey(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[0]
+}
+
 func (c *console) handleState(w http.ResponseWriter, r *http.Request) {
 	s := c.srv
 	resp := stateResponse{
@@ -159,6 +173,7 @@ func (c *console) handleState(w http.ResponseWriter, r *http.Request) {
 			IsWeb: p.IsWebSession(), Models: p.Models,
 			Endpoint: "http://" + s.Addr() + "/p/" + p.Name + "/v1",
 			Listen:   p.Listen, KeyHint: keyHint(p.Keys), Accounts: len(p.Accounts),
+			ClientKey:     firstKey(p.Keys),
 			AccountLabels: accountLabels(p),
 			HasKey:        hasKey, KeySource: source,
 			CanEditKey: !p.IsWebSession() && !p.Anonymous,

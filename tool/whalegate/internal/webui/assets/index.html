@@ -120,9 +120,11 @@
 <main>
   <nav>
     <button data-tab="platforms" class="active">平台</button>
+    <button data-tab="usage">怎么用</button>
     <button data-tab="logs">日志</button>
   </nav>
   <section id="platforms" class="active"></section>
+  <section id="usage"></section>
   <section id="logs">
     <div class="card">
       <div class="row" style="margin-bottom:10px">
@@ -402,6 +404,148 @@ function renderPlatforms() {
   }
 }
 
+// gatewayBase is the URL a client points at to reach one platform through the
+// gateway. Each platform gets its own path, so switching provider means
+// switching the base URL, not the credentials.
+function gatewayBase(name) {
+  return "http://" + state.listen + "/p/" + name + "/v1";
+}
+
+// copyToClipboard writes text and flashes the button. The clipboard API needs a
+// secure context; loopback http qualifies, but the fallback costs little.
+async function copyToClipboard(text, btn) {
+  const restore = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "已复制";
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); btn.textContent = "已复制"; }
+    catch (e2) { btn.textContent = "复制失败"; }
+    document.body.removeChild(ta);
+  }
+  setTimeout(() => { btn.textContent = restore; }, 1200);
+}
+
+// fieldLine renders one "label + value + 复制" row.
+function fieldLine(label, value, copyValue) {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.marginTop = "6px";
+  const k = document.createElement("span");
+  k.className = "sub";
+  k.style.minWidth = "76px";
+  k.textContent = label;
+  const v = document.createElement("code");
+  v.style.flex = "1 1 auto";
+  v.style.wordBreak = "break-all";
+  v.textContent = value;
+  const b = document.createElement("button");
+  b.className = "act";
+  b.textContent = "复制";
+  b.onclick = () => copyToClipboard(copyValue || value, b);
+  row.appendChild(k); row.appendChild(v); row.appendChild(b);
+  return row;
+}
+
+// localKey is the key a client must present to this gateway for one platform.
+// It is NOT the upstream key: it is a local access token the user defined in
+// config.yaml, so showing it here leaks nothing that costs money.
+function localKey(p) {
+  return p.client_key || "sk-local-" + p.name;
+}
+
+function renderUsage() {
+  const root = $("#usage");
+  if (!root || !state) return;
+  root.innerHTML = "";
+  const enabled = (state.platforms || []).filter((p) => p.enabled);
+
+  const how = document.createElement("div");
+  how.className = "card";
+  const t = document.createElement("div");
+  t.className = "name";
+  t.textContent = "怎么用";
+  how.appendChild(t);
+  for (const s of [
+    "网关地址是 http://" + state.listen + "。客户端连的永远是这里，不是上游平台；上游地址你只在「平台」页填一次。",
+    "API Key 有两种：「本地 key」是客户端连网关用的，你自己定的、不花钱；「上游 key」是网关去连平台时用的，那才是要花钱的那个。",
+    "把下面某个平台的 Base URL 和 API Key 填进任何 OpenAI 兼容的客户端（Codex、Cherry Studio、Open WebUI…）就能用了。",
+  ]) {
+    const d = document.createElement("div");
+    d.className = "sub";
+    d.style.marginTop = "6px";
+    d.textContent = s;
+    how.appendChild(d);
+  }
+  root.appendChild(how);
+
+  if (!enabled.length) {
+    const none = document.createElement("div");
+    none.className = "card empty";
+    none.textContent = "还没有可用的平台。先到「平台」页填上上游 key，或启用 kilo / pollinations —— 这两个不需要 key。";
+    root.appendChild(none);
+    return;
+  }
+
+  for (const p of enabled) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const head = document.createElement("div");
+    head.className = "plat";
+    const left = document.createElement("div");
+    left.style.flex = "1 1 auto";
+    const nm = document.createElement("div");
+    nm.className = "name";
+    nm.textContent = p.name;
+    left.appendChild(nm);
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = p.type + (p.models && p.models.length ? " · " + p.models.join(", ") : "");
+    left.appendChild(sub);
+    head.appendChild(left);
+    const all = document.createElement("button");
+    all.className = "act primary";
+    all.textContent = "复制这一条";
+    all.onclick = () => copyToClipboard(
+      p.name + "\nBase URL: " + gatewayBase(p.name) + "\nAPI Key: " + localKey(p), all);
+    head.appendChild(all);
+    card.appendChild(head);
+    card.appendChild(fieldLine("Base URL", gatewayBase(p.name)));
+    card.appendChild(fieldLine("API Key", p.client_key || "(不需要)", p.client_key || ""));
+    root.appendChild(card);
+  }
+
+  const first = enabled[0];
+  const model = (first.models && first.models[0]) || "gpt-4o-mini";
+  const body = JSON.stringify({ model: model, messages: [{ role: "user", content: "hi" }] });
+  const curl = "curl " + gatewayBase(first.name) + "/chat/completions" +
+    " -H 'Authorization: Bearer " + localKey(first) + "'" +
+    " -H 'Content-Type: application/json'" +
+    " -d '" + body + "'";
+  const examples = document.createElement("div");
+  examples.className = "card";
+  const et = document.createElement("div");
+  et.className = "name";
+  et.textContent = "客户端示例（以 " + first.name + " 为例）";
+  examples.appendChild(et);
+  const code = document.createElement("pre");
+  code.className = "log";
+  code.textContent = [
+    "# curl",
+    curl,
+    "",
+    "# Codex / 其他 OpenAI 兼容客户端",
+    "OPENAI_BASE_URL=" + gatewayBase(first.name),
+    "OPENAI_API_KEY=" + localKey(first),
+  ].join("\n");
+  examples.appendChild(code);
+  root.appendChild(examples);
+}
+
 async function refresh() {
   try {
     state = await api("/api/state");
@@ -409,6 +553,7 @@ async function refresh() {
     $("#listen").textContent = state.listen;
     $("#sealer").textContent = state.sealer || "无会话存储";
     renderPlatforms();
+    if ($("#usage").classList.contains("active")) renderUsage();
     const running = state.login && state.login.state === "running";
     clearTimeout(timer);
     timer = setTimeout(refresh, running ? 1000 : 4000);
@@ -547,6 +692,7 @@ document.querySelectorAll("nav button").forEach((b) => {
     b.classList.add("active");
     $("#" + b.dataset.tab).classList.add("active");
     if (b.dataset.tab === "logs") loadLogs();
+    if (b.dataset.tab === "usage") renderUsage();
   };
 });
 $("#refreshLogs").onclick = loadLogs;
