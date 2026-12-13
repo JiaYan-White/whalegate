@@ -25,3 +25,7 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# --- 开发用会话目录 ---
+# .dev-config.yaml 把 session_dir 指到这里，里面是本机加密凭据与令牌。
+.dev-sessions/
