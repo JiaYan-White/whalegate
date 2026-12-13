@@ -30,6 +30,7 @@
 | `tool/.gopath/` | Go 的模块缓存和编译缓存（离线构建全靠它，别删） |
 | `tool/acl-recovery/` | 一次 Windows ACL 修复工具留下的 JSONL 报告 |
 | `toolx/probe_toolx.exe` | 单独编译出来的探测小工具 |
+| `.dev-sessions/` | 开发实例的会话目录（DPAPI 加密的上游凭据 + `tokens.json`），**不能入库** |
 | `whalegate-release/` | 发行版：`whalegate.exe`（v0.1.0，15 MB）+ 精简配置 |
 
 > 注意：`scripts/env.sh` 里原来写死了旧路径 `D:\beq\document\tool\.gopath`，
@@ -80,8 +81,32 @@ Anthropic 都只是薄薄一层适配器。
 - **限流**：`max_concurrent_streams` 信号量 + `max_body_bytes`（默认 32 MiB）
 - **内存**：`GOMEMLIMIT` 默认压到 220 MiB，长期挂着不涨
 - **端口占用**：窗口模式会自动换端口；服务模式按配置报错
-- **管理台**：`/api/state`、`/api/logs`、`/api/login`、`/api/logout`、`/api/test`，
-  只对 loopback Host 应答，不用平台 key 认证
+- **管理台 API**：`/api/state`、`/api/logs`、`/api/requests`、`/api/keys`、
+  `/api/tokens`、`/api/login`、`/api/logout`、`/api/test`，只对 loopback Host
+  应答，不用平台 key 认证
+
+## 控制台
+
+打开网关地址就是控制台（窗口模式自带 WebView2，`-headless` 时用
+`http://127.0.0.1:8787/`）。八个页面，对应八件日常要做的事：
+
+| 页面 | 干什么 |
+| --- | --- |
+| 总览 | 可用平台/模型数、网关卡地址、运行时长、会话存储方式；请求统计卡按最近 500 条请求在前端聚合（总请求、成功/失败、成功率、平均与 P95 耗时、tokens、最活跃平台与最常用模型 Top 3） |
+| 平台 | 一行一个平台/渠道的表格：类型、状态、模型数、凭据来源、延迟。勾选后可批量测试、批量复制接入地址、批量删除本机 key；「测试全部可用平台」串行跑完每个平台 |
+| 模型 | 按模型名聚合，一个模型一行，渠道以 chip 列出。单渠道直接「去试聊」，多渠道点 chip 带着该平台进试聊；整表可复制全部模型名 |
+| 试聊 | 选平台+模型直接发一句话，走的是真实网关路径（`/p/<平台>/v1/chat/completions`），和外部客户端完全一样；回复里带耗时与 token 用量 |
+| 接入 | 六步向导：上游清单 → 填 key → 取模型 → 本地 key → 客户端配置 → 验证 |
+| 怎么用 | Base URL 与本地 key 的说明页，按平台给出可直接粘贴的客户端配置 |
+| 令牌 | 本地 key 的签发、复制、删除。config.yaml 里的静态 key 标记为「来自 config.yaml」且不可删；新签发的明文只在当次显示，点「我已保存」即清空 |
+| 日志 | 请求级日志（时间/平台/模型/状态/耗时/tokens/账户/说明，可筛选、复制、清空）+ 服务日志 |
+
+两条贯穿全局的约定：
+
+- **凭证边界只有一句**：上游 key 只留在网关里，客户端只拿本地 key。
+- 页面每 1–4 秒轮询 `/api/state` 重绘，所以每个视图的数据都存在模块状态里、
+  不留在 DOM，否则一刷新就丢；表格重绘前会比对新旧签名，签名没变就不重绘，
+  以免抢走正在打字的焦点和滚动位置。
 
 ## 怎么跑
 
@@ -109,9 +134,10 @@ go run ./cmd/gateway -headless -config config.yaml
 ## 配置
 
 - `config.example.yaml` —— 只有两个官方平台的干净示例，适合入门
-- `config.yaml` —— 实际在用的那份，挂了 8 个平台（kilo / nvidia / ark / cf /
-  openrouter / qianfan / modelscope，智谱那段被注释掉了）
-- `whalegate-release/config.yaml` —— 发行版精简配置，3 个平台
+- `config.yaml` —— 实际在用的那份，挂了 10 个平台（kilo / pollinations /
+  nvidia / nvidia-chat / ark / ark-responses / cf / openrouter / qianfan /
+  modelscope，智谱那段被注释掉了）
+- `whalegate-release/config.yaml` —— 发行版精简配置，4 个平台
 
 上游真 key 一律走环境变量 `${...}`，配置文件里不落明文：
 
@@ -132,9 +158,9 @@ export MODELSCOPE_API_KEY=...
 - `go build ./...` ✅ 通过
 - `go test ./...` ✅ 全绿（config / desktop / gateway / launcher / protocol×2 /
   session / upstream/web 都有测试，`ir`、`upstream`、`webui`、`cmd` 无测试）
-- 没有 git 仓库，只有工作区文件
-- 发行版 `whalegate-release/whalegate.exe` 是 12-11 20:51 编出来的 v0.1.0，
-  比目录里所有 `.go` 源文件都新，可以直接跑
+- 仓库是 git 了（12 笔提交，从 `bf96b46 baseline` 起），日常每步改动单独一笔
+- 发行版 `whalegate-release/whalegate.exe` 还是 12-11 20:51 的 v0.1.0，
+  **比现在的源码旧**，要最新的行为请自己 `go build`（`make release` 另说）
 - `config.yaml` 里的域名有些看着不对劲（`open.DeepSeek.cn`、`api.kilo.ai`），
   像是做脱敏处理时替换过，接真上游前得逐条核对
 
@@ -151,6 +177,8 @@ tool/whalegate/
 │   │   ├── chat/        Chat Completions 编解码
 │   │   └── anthropic/   Messages 编解码
 │   ├── gateway/         路由 /p/<平台>/、鉴权、限流、管理台 API
+│   │                    同目录还有 reqlog.go（请求日志）、tokens.go（本地 key 存储）、
+│   │                    webroute.go（控制台挂载与会话目录探测）
 │   ├── upstream/        三种 API 适配器 + 账号池 + HTTP doer
 │   │   └── web/         网页会话适配器 + recipe 注册表
 │   ├── session/         DPAPI 加密的 cookie 保险箱
