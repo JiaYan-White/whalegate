@@ -189,6 +189,7 @@
     <button type="button" data-tab="playground">试聊</button>
     <button type="button" data-tab="onboard">接入</button>
     <button type="button" data-tab="usage">怎么用</button>
+    <button type="button" data-tab="tokens">令牌</button>
     <button type="button" data-tab="logs">日志</button>
   </nav>
   <section id="overview" class="active"></section>
@@ -221,6 +222,7 @@
   </section>
   <section id="onboard"></section>
   <section id="usage"></section>
+  <section id="tokens"></section>
   <section id="logs">
     <div class="card">
       <div class="row" style="margin-bottom:10px">
@@ -1223,6 +1225,479 @@ function renderUsage() {
   root.appendChild(examples);
 }
 
+// ---- 令牌 ----
+
+// 令牌页的可变状态全部放在模块级变量里。原因和平台草稿一样：1 秒轮询会重绘
+// 当前页签，只存在 DOM 里的东西会被从用户手下抹掉。其中最重要的是 tokenNewKey
+// —— 明文 key 服务端只返回一次，它必须活过每一次重绘，直到用户点「我已保存」。
+let tokensData = null;        // 最近一次 GET /api/tokens 的 tokens 数组；null = 还没拿到
+let tokensErr = "";           // 最近一次加载失败的原因，"" = 正常
+let tokensErrStatus = 0;      // 那次失败的 HTTP 状态：用来把 404（后端未就绪）单独说清
+let tokensLoadedAt = 0;       // 最近一次请求时间，用于节流
+let tokensInflight = false;   // 同时只允许一个 /api/tokens 在飞
+let tokensSig = "";           // 列表签名：没变就不重建表格，避免打断选中与滚动
+let tokenPlatSig = "";        // 平台下拉签名
+let tokenUsageSig = "";       // 「怎么用」块签名
+let tokenNoteSig = "";        // 提示区签名
+let tokenPlatformDraft = "";  // 新增表单：选中的平台，"" = 全局
+let tokenKeyDraft = "";       // 新增表单：手填的 key，"" = 让服务端随机生成
+let tokenActionErr = "";      // 新增/删除的失败信息
+let tokenNotice = "";         // 中性提示（例如新增成功但服务端没返回明文）
+let tokenNewKey = "";         // 明文 key：只保留到「我已保存」，绝不落盘
+let tokenNewMeta = null;      // 明文 key 的 {platform, hint, created}
+
+// tokenEl is the short element builder this page uses. Every value goes in
+// through textContent, so nothing the server returns can ever become markup.
+function tokenEl(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+// fmtWhen renders an RFC3339 stamp as a compact local time. An unparsable stamp
+// is shown verbatim rather than as "Invalid Date", and the raw value stays in
+// the title attribute, so nothing is hidden.
+function fmtWhen(s) {
+  if (!s) return "—";
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return String(s);
+  const p = (n) => (n < 10 ? "0" + n : String(n));
+  return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+
+// apiTokens is api() plus the error code and status. The 令牌 page has to tell
+// "这条来自 config.yaml，去配置文件删" apart from "后端还没实现"，and only the
+// structured error carries that. It stays separate so api() keeps behaving the
+// same for every other page.
+async function apiTokens(path, opts) {
+  const r = await fetch(path, opts);
+  const body = await r.json().catch(() => null);
+  if (!r.ok) {
+    const e = body && body.error ? body.error : null;
+    const err = new Error((e && e.message) || (r.status + " " + r.statusText));
+    err.status = r.status;
+    err.code = (e && e.code) || "";
+    throw err;
+  }
+  return body;
+}
+
+async function loadTokens() {
+  if (tokensInflight) return;
+  tokensInflight = true;
+  tokensLoadedAt = Date.now();
+  try {
+    const r = await apiTokens("/api/tokens");
+    tokensData = Array.isArray(r && r.tokens) ? r.tokens : [];
+    tokensErr = "";
+    tokensErrStatus = 0;
+  } catch (e) {
+    // Keep the last good list on screen: a transient failure must not look like
+    // "你一个令牌都没有".
+    tokensErr = e.message;
+    tokensErrStatus = e.status || 0;
+  } finally {
+    tokensInflight = false;
+  }
+  renderTokens();
+}
+
+// tokensSignature covers exactly the fields the table shows, so a repaint only
+// rebuilds rows when something visible actually changed.
+function tokensSignature() {
+  return JSON.stringify((tokensData || []).map((t) =>
+    [t.id, t.platform, t.hint, t.source, t.created, t.last_used]));
+}
+
+// tokenUsageBase is the base URL a client uses for the token being described.
+// A global token goes to the root /v1, which the gateway mounts; a platform
+// token goes to that platform's own base, which /api/state already computes.
+function tokenUsageBase() {
+  const name = tokenPlatformDraft;
+  if (name) {
+    const p = ((state && state.platforms) || []).find((x) => x.name === name);
+    if (p) return clientBase(p);
+  }
+  return "http://" + state.listen + "/v1";
+}
+
+// ensureTokenScaffold builds the page once and then leaves it alone. Rebuilding
+// it on every poll is exactly the bug this page must not have: it would clear
+// the one-time plaintext key, the password box and the platform choice.
+function ensureTokenScaffold() {
+  const root = $("#tokens");
+  if (!root || $("#tokenListBody")) return;
+  root.replaceChildren();
+
+  // 新增区
+  const add = tokenEl("div", "card");
+  const ah = tokenEl("div", "row");
+  const at = tokenEl("div", "name", "新增令牌");
+  at.style.flex = "1 1 auto";
+  ah.appendChild(at);
+  add.appendChild(ah);
+  add.appendChild(tokenEl("div", "sub",
+    "令牌是客户端连网关用的本地 key：可以每个平台发一个，也可以发一个全局的。" +
+    "key 留空就由服务端随机生成一个强 key。"));
+
+  const form = tokenEl("div", "row");
+  form.style.marginTop = "10px";
+  const sel = tokenEl("select", "inp");
+  sel.id = "tokenPlatform";
+  sel.title = "归属平台";
+  sel.onchange = () => {
+    tokenPlatformDraft = sel.value;
+    tokenUsageSig = "";
+    renderTokens();
+  };
+  form.appendChild(sel);
+
+  const keyIn = tokenEl("input", "inp");
+  keyIn.id = "tokenKey";
+  keyIn.type = "password";
+  keyIn.placeholder = "手填 key（留空则随机生成）";
+  keyIn.autocomplete = "off";
+  keyIn.spellcheck = false;
+  keyIn.style.flex = "1 1 240px";
+  keyIn.style.minWidth = "180px";
+  keyIn.value = tokenKeyDraft;
+  keyIn.oninput = () => { tokenKeyDraft = keyIn.value; };
+  form.appendChild(keyIn);
+
+  const create = tokenEl("button", "act primary", "生成并新增");
+  create.id = "tokenCreate";
+  create.onclick = createToken;
+  form.appendChild(create);
+
+  const chint = tokenEl("span", "sub", "");
+  chint.id = "tokenCreateHint";
+  form.appendChild(chint);
+  add.appendChild(form);
+  root.appendChild(add);
+
+  // 明文 key 展示区。它是常驻节点，只切 display：轮询永远删不掉它。
+  const nb = tokenEl("div", "card");
+  nb.id = "tokenNewCard";
+  nb.style.display = "none";
+  nb.appendChild(tokenEl("div", "name", "新令牌（明文只显示这一次）"));
+  nb.appendChild(tokenEl("div", "warnbox bad",
+    "只显示这一次，请立即保存。网关只保存提示串，不保存明文；" +
+    "点「我已保存」或关掉这一页后就再也看不到它了。"));
+  const nrow = tokenEl("div", "row");
+  nrow.style.marginTop = "8px";
+  const nval = tokenEl("code", "", "");
+  nval.id = "tokenNewValue";
+  nval.style.flex = "1 1 auto";
+  nval.style.wordBreak = "break-all";
+  nrow.appendChild(nval);
+  const ncopy = tokenEl("button", "act primary", "复制");
+  ncopy.id = "tokenNewCopy";
+  ncopy.onclick = () => copyToClipboard(tokenNewKey, ncopy);
+  nrow.appendChild(ncopy);
+  const ndone = tokenEl("button", "act", "我已保存");
+  ndone.id = "tokenNewDone";
+  ndone.onclick = () => { tokenNewKey = ""; tokenNewMeta = null; renderTokens(); };
+  nrow.appendChild(ndone);
+  nb.appendChild(nrow);
+  const nmeta = tokenEl("div", "sub", "");
+  nmeta.id = "tokenNewMeta";
+  nb.appendChild(nmeta);
+  root.appendChild(nb);
+
+  // 列表
+  const list = tokenEl("div", "card");
+  const lh = tokenEl("div", "row");
+  lh.style.marginBottom = "10px";
+  const lt = tokenEl("div", "name", "令牌列表");
+  lt.style.flex = "1 1 auto";
+  lh.appendChild(lt);
+  const rf = tokenEl("button", "act", "刷新");
+  rf.id = "tokenRefresh";
+  rf.onclick = () => { tokensLoadedAt = 0; loadTokens(); };
+  lh.appendChild(rf);
+  const cnt = tokenEl("span", "sub", "");
+  cnt.id = "tokenCount";
+  lh.appendChild(cnt);
+  list.appendChild(lh);
+
+  const note = tokenEl("div", "");
+  note.id = "tokenNote";
+  list.appendChild(note);
+
+  const wrap = tokenEl("div", "reqwrap");
+  const tbl = tokenEl("table", "tbl");
+  const thead = tokenEl("thead");
+  const hr = tokenEl("tr");
+  for (const h of ["令牌", "归属平台", "来源", "创建时间", "最近使用", "操作"]) {
+    hr.appendChild(tokenEl("th", "", h));
+  }
+  thead.appendChild(hr);
+  tbl.appendChild(thead);
+  const tb = tokenEl("tbody");
+  tb.id = "tokenListBody";
+  tbl.appendChild(tb);
+  wrap.appendChild(tbl);
+  list.appendChild(wrap);
+  root.appendChild(list);
+
+  // 怎么用
+  const use = tokenEl("div", "card");
+  use.appendChild(tokenEl("div", "name", "这个令牌怎么用"));
+  const ub = tokenEl("div", "");
+  ub.id = "tokenUsageBody";
+  use.appendChild(ub);
+  root.appendChild(use);
+}
+
+// tokenRow renders one list row. A config-managed token gets no delete button
+// at all: the gateway would refuse it, and a button that can only fail is worse
+// than a sentence saying where the token actually lives.
+function tokenRow(t) {
+  const tr = tokenEl("tr");
+  const isConfig = t.source === "config";
+
+  const hint = tokenEl("td", "", t.hint || "(无提示)");
+  if (t.hint) hint.title = t.hint;
+  tr.appendChild(hint);
+
+  tr.appendChild(tokenEl("td", "", t.platform ? t.platform : "全部平台"));
+
+  const src = tokenEl("td");
+  src.appendChild(tag(isConfig ? "config.yaml" : "控制台", isConfig ? "warn" : "ok"));
+  tr.appendChild(src);
+
+  const ct = tokenEl("td", "reqtime", fmtWhen(t.created));
+  if (t.created) ct.title = t.created;
+  tr.appendChild(ct);
+
+  const lu = tokenEl("td", "reqtime", t.last_used ? fmtWhen(t.last_used) : "从未使用");
+  if (t.last_used) lu.title = t.last_used;
+  tr.appendChild(lu);
+
+  const op = tokenEl("td");
+  if (isConfig) {
+    op.appendChild(tokenEl("span", "sub", "来自 config.yaml"));
+  } else {
+    const del = tokenEl("button", "act", "删除");
+    del.onclick = () => deleteToken(t.id, t.hint, del);
+    op.appendChild(del);
+  }
+  tr.appendChild(op);
+  return tr;
+}
+
+// renderTokenUsage describes the token currently selected in the add form, and
+// shows the plaintext for as long as it is still on screen.
+function renderTokenUsage() {
+  const body = $("#tokenUsageBody");
+  if (!body) return;
+  const base = tokenUsageBase();
+  if (!base) return;
+  const sig = JSON.stringify([base, tokenNewKey]);
+  if (sig === tokenUsageSig) return;
+  tokenUsageSig = sig;
+  body.replaceChildren();
+
+  const p = ((state && state.platforms) || []).find((x) => x.name === tokenPlatformDraft);
+  body.appendChild(tokenEl("div", "sub",
+    "把这个令牌（" + (p ? p.name : "全部平台") + "）填进任何 OpenAI 兼容客户端："));
+  body.appendChild(fieldLine("Base URL", base, base));
+  if (tokenNewKey) {
+    body.appendChild(fieldLine("API Key", tokenNewKey, tokenNewKey));
+  } else {
+    const r = tokenEl("div", "row");
+    r.style.marginTop = "6px";
+    const k = tokenEl("span", "sub", "API Key");
+    k.style.minWidth = "76px";
+    const v = tokenEl("code", "", "（明文只在新增成功后显示一次）");
+    v.style.flex = "1 1 auto";
+    r.appendChild(k);
+    r.appendChild(v);
+    body.appendChild(r);
+  }
+
+  const block = tokenEl("div", "");
+  block.style.marginTop = "8px";
+  const demo = { model: "<模型名>", messages: [{ role: "user", content: "hi" }] };
+  const curl = "curl " + base + "/chat/completions" +
+    " -H 'Authorization: Bearer " + (tokenNewKey || "<key>") + "'" +
+    " -H 'Content-Type: application/json'" +
+    " -d '" + JSON.stringify(demo) + "'";
+  block.appendChild(tokenEl("pre", "log", curl));
+  body.appendChild(block);
+}
+
+// renderTokens is idempotent on purpose: goTab calls it on every poll, so every
+// piece of it must be safe to run once a second without disturbing the user.
+function renderTokens() {
+  const root = $("#tokens");
+  if (!root) return;
+  ensureTokenScaffold();
+
+  // 平台下拉只在平台集合变化时重建：每次轮询都重建会关掉用户正打开的菜单。
+  if (state) {
+    const ps = state.platforms || [];
+    const psig = JSON.stringify(ps.map((p) => [p.name, !!p.enabled]));
+    if (psig !== tokenPlatSig) {
+      tokenPlatSig = psig;
+      const sel = $("#tokenPlatform");
+      const keep = tokenPlatformDraft;
+      sel.replaceChildren();
+      const all = tokenEl("option", "", "全部平台");
+      all.value = "";
+      sel.appendChild(all);
+      for (const p of ps) {
+        const o = tokenEl("option", "", p.enabled ? p.name : p.name + "（未启用）");
+        o.value = p.name;
+        sel.appendChild(o);
+      }
+      tokenPlatformDraft = ps.some((p) => p.name === keep) ? keep : "";
+      sel.value = tokenPlatformDraft;
+    }
+    const chint = $("#tokenCreateHint");
+    if (chint) {
+      chint.textContent = tokenPlatformDraft
+        ? "归属平台 " + tokenPlatformDraft
+        : "全局令牌：所有平台都接受";
+    }
+  }
+
+  // 明文展示区：每次重绘都按模块变量还原，而且只切 display，不重建节点。
+  const nb = $("#tokenNewCard");
+  if (nb) {
+    if (tokenNewKey) {
+      nb.style.display = "";
+      const nv = $("#tokenNewValue");
+      if (nv && nv.textContent !== tokenNewKey) nv.textContent = tokenNewKey;
+      const nm = $("#tokenNewMeta");
+      if (nm) {
+        nm.textContent = tokenNewMeta
+          ? "归属 " + (tokenNewMeta.platform || "全部平台") +
+            (tokenNewMeta.hint ? " · 提示串 " + tokenNewMeta.hint : "") +
+            (tokenNewMeta.created ? " · 创建于 " + fmtWhen(tokenNewMeta.created) : "")
+          : "";
+      }
+    } else {
+      nb.style.display = "none";
+      const nv = $("#tokenNewValue");
+      if (nv) nv.textContent = "";
+      const nm = $("#tokenNewMeta");
+      if (nm) nm.textContent = "";
+    }
+  }
+
+  const sig = tokensSignature();
+  const tb = $("#tokenListBody");
+  if (tb && sig !== tokensSig) {
+    tokensSig = sig;
+    tb.replaceChildren();
+    const list = tokensData || [];
+    if (!list.length && !tokensErr) {
+      const tr = tokenEl("tr");
+      const td = tokenEl("td", "sub", "还没有令牌。用上面的表单新增一个。");
+      td.colSpan = 6;
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    }
+    for (const t of list) tb.appendChild(tokenRow(t));
+  }
+
+  const cnt = $("#tokenCount");
+  if (cnt) cnt.textContent = tokensData ? (tokensData.length + " 个令牌") : "—";
+
+  const nsig = JSON.stringify([tokensErr, tokensErrStatus, tokenNotice, tokenActionErr]);
+  const note = $("#tokenNote");
+  if (note && nsig !== tokenNoteSig) {
+    tokenNoteSig = nsig;
+    note.replaceChildren();
+    if (tokensErr) {
+      const w = tokenEl("div", "warnbox bad");
+      w.textContent = tokensErrStatus === 404
+        ? "后端令牌接口未就绪（GET /api/tokens 返回 404）：" + tokensErr +
+          "。等后端合并并重启网关后，这里就能列出令牌了。"
+        : "加载令牌失败：" + tokensErr;
+      note.appendChild(w);
+    }
+    if (tokenNotice) note.appendChild(tokenEl("div", "warnbox", tokenNotice));
+    if (tokenActionErr) note.appendChild(tokenEl("div", "warnbox bad", "操作失败：" + tokenActionErr));
+  }
+
+  if (state) renderTokenUsage();
+}
+
+// createToken posts the add form. The plaintext key is put straight into the
+// module variable before anything else can repaint, because the server will
+// never return it again.
+async function createToken() {
+  const btn = $("#tokenCreate");
+  const platform = tokenPlatformDraft;
+  const key = tokenKeyDraft;
+  tokenActionErr = "";
+  tokenNotice = "";
+  if (btn) { btn.disabled = true; btn.textContent = "新增中…"; }
+  try {
+    const r = await apiTokens("/api/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: platform, key: key }),
+    });
+    tokenNewKey = (r && r.key) || "";
+    tokenNewMeta = {
+      platform: (r && r.platform) || platform,
+      hint: (r && r.hint) || "",
+      created: (r && r.created) || "",
+    };
+    if (!tokenNewKey) {
+      tokenNotice = "新增成功，但服务端没有返回明文 key，无法复制使用（契约要求返回 key 字段）。";
+    }
+    const sel = $("#tokenPlatform");
+    let plat = tokenNewMeta.platform;
+    if (plat && sel && !Array.from(sel.options).some((o) => o.value === plat)) plat = "";
+    tokenPlatformDraft = plat;
+    if (sel) sel.value = plat;
+    tokenKeyDraft = "";
+    const ki = $("#tokenKey");
+    if (ki) ki.value = "";
+    tokenUsageSig = "";
+    tokensLoadedAt = 0;
+    await loadTokens();
+  } catch (e) {
+    tokenActionErr = e.message + (e.code ? "（" + e.code + "）" : "");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "生成并新增"; }
+    renderTokens();
+  }
+}
+
+// deleteToken asks first, because a local key that clients are already using
+// stops working the moment the row is gone.
+async function deleteToken(id, hint, btn) {
+  if (!confirm("删除令牌「" + (hint || id) + "」？用它连网关的客户端会立刻被拒，且无法撤销。")) return;
+  tokenActionErr = "";
+  tokenNotice = "";
+  if (btn) { btn.disabled = true; btn.textContent = "删除中…"; }
+  try {
+    await apiTokens("/api/tokens?id=" + encodeURIComponent(id), { method: "DELETE" });
+    tokensLoadedAt = 0;
+    await loadTokens();
+  } catch (e) {
+    tokenActionErr = e.message + (e.code ? "（" + e.code + "）" : "");
+    if (btn) { btn.disabled = false; btn.textContent = "删除"; }
+  }
+  renderTokens();
+}
+
+// enterTokens is what goTab runs for the 令牌 page. It refetches at most every
+// couple of seconds and rebuilds only what changed, so a repaint never disturbs
+// the form or the one-time plaintext key.
+function enterTokens() {
+  ensureTokenScaffold();
+  const ttl = tokensErr ? 15000 : 2000;
+  if (!tokensInflight && Date.now() - tokensLoadedAt >= ttl) loadTokens();
+  renderTokens();
+}
+
 // ---- 总览 / 模型 / 试聊 ----
 
 // goTab switches pages. It is the single place that knows which page needs
@@ -1238,6 +1713,7 @@ function goTab(name) {
   else if (name === "models") renderModels();
   else if (name === "playground") fillPlatformSelect();
   else if (name === "onboard") renderOnboard();
+  else if (name === "tokens") enterTokens();
 }
 
 // repaintActive re-renders whatever page is on screen. The poll calls this
