@@ -2162,69 +2162,135 @@ async function testAllPlatforms(btn) {
   repaintActive();
 }
 
+// renderModels draws the aggregated model list: one row per distinct model
+// name, with every enabled platform that serves it. Grouping by platform (the
+// older shape) repeats a model once per channel, which is exactly what someone
+// choosing a model does not want to read.
 function renderModels() {
   const list = $("#modelList");
   if (!list || !state) return;
   const needle = modelSearch.trim().toLowerCase();
-  list.innerHTML = "";
-  const groups = [];
+
+  // modelIndex maps a model name to the enabled platforms that serve it. Insert
+  // order follows the platform order from /api/state, so the list is stable
+  // between polls instead of reshuffling.
+  const modelIndex = new Map();
   let total = 0;
   for (const p of state.platforms || []) {
     if (!p.enabled) continue;
-    const models = (p.models || []).filter((m) => !needle || m.toLowerCase().includes(needle));
-    total += models.length;
-    if (models.length) groups.push({ p: p, models: models });
+    for (const m of p.models || []) {
+      total++;
+      if (needle && !m.toLowerCase().includes(needle)) continue;
+      if (!modelIndex.has(m)) modelIndex.set(m, []);
+      modelIndex.get(m).push(p.name);
+    }
   }
-  if ($("#modelCount")) $("#modelCount").textContent = total + " 个模型";
-  if (!groups.length) {
+  // A model the user filtered down to nothing must not leave a stale count.
+  if ($("#modelCount")) {
+    $("#modelCount").textContent = needle
+      ? modelIndex.size + " 个匹配 · 共 " + total + " 个接入点"
+      : modelIndex.size + " 个模型 · " + total + " 个接入点";
+  }
+
+  // Going to the playground needs a platform that actually serves the model, so
+  // the row carries the first one rather than assuming the current selection.
+  const openInPlayground = (model, platform) => {
+    goTab("playground");
+    const sel = $("#pgPlatform");
+    if (sel) {
+      sel.value = platform;
+      pgSyncModels();
+    }
+    if ($("#pgModel")) $("#pgModel").value = model;
+  };
+
+  list.innerHTML = "";
+  if (!modelIndex.size) {
     const d = document.createElement("div");
     d.className = "card empty";
     d.textContent = needle ? "没有匹配的模型" : "还没有可用平台，先到「平台」页配置。";
     list.appendChild(d);
     return;
   }
-  for (const g of groups) {
-    const card = document.createElement("div");
-    card.className = "card";
-    const head = document.createElement("div");
-    head.className = "row";
-    head.style.marginBottom = "8px";
-    const nm = document.createElement("div");
-    nm.className = "name";
-    nm.style.flex = "1 1 auto";
-    nm.textContent = g.p.name;
-    head.appendChild(nm);
-    const cp = document.createElement("button");
-    cp.className = "act";
-    cp.textContent = "复制全部";
-    cp.onclick = () => copyToClipboard(g.models.join("\n"), cp);
-    head.appendChild(cp);
-    const use = document.createElement("button");
-    use.className = "act";
-    use.textContent = "去试聊";
-    use.onclick = () => {
-      goTab("playground");
-      $("#pgPlatform").value = g.p.name;
-      pgSyncModels();
-      if (g.models[0]) $("#pgModel").value = g.models[0];
-    };
-    head.appendChild(use);
-    card.appendChild(head);
+
+  const card = document.createElement("div");
+  card.className = "card reqwrap";
+
+  const bar = document.createElement("div");
+  bar.className = "row";
+  bar.style.marginBottom = "10px";
+  const bt = document.createElement("div");
+  bt.className = "name";
+  bt.style.flex = "1 1 auto";
+  bt.textContent = "全部模型（按模型聚合）";
+  bar.appendChild(bt);
+  const cpAll = document.createElement("button");
+  cpAll.className = "act";
+  cpAll.textContent = "复制全部模型名";
+  cpAll.onclick = () => copyToClipboard([...modelIndex.keys()].join("\n"), cpAll);
+  bar.appendChild(cpAll);
+  card.appendChild(bar);
+
+  const tbl = document.createElement("table");
+  tbl.className = "tbl";
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  for (const h of ["模型", "可用渠道", "操作"]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    hr.appendChild(th);
+  }
+  thead.appendChild(hr);
+  tbl.appendChild(thead);
+
+  const tb = document.createElement("tbody");
+  for (const [name, plats] of modelIndex) {
+    const tr = document.createElement("tr");
+
+    const c1 = document.createElement("td");
+    c1.style.wordBreak = "break-all";
+    c1.textContent = name;
+    tr.appendChild(c1);
+
+    const c2 = document.createElement("td");
     const chips = document.createElement("div");
     chips.className = "chips";
-    for (const m of g.models) {
+    for (const pn of plats) {
       const c = document.createElement("button");
       c.className = "chip";
-      c.textContent = m;
-      c.title = "点击复制模型名";
-      c.onclick = () => copyToClipboard(m, c);
+      c.textContent = pn;
+      c.title = "用 " + pn + " 试这个模型";
+      c.onclick = () => openInPlayground(name, pn);
       chips.appendChild(c);
     }
-    card.appendChild(chips);
-    list.appendChild(card);
-  }
-}
+    c2.appendChild(chips);
+    tr.appendChild(c2);
 
+    const c3 = document.createElement("td");
+    const box = document.createElement("div");
+    box.className = "row";
+    const cp = document.createElement("button");
+    cp.className = "act";
+    cp.textContent = "复制";
+    cp.onclick = () => copyToClipboard(name, cp);
+    box.appendChild(cp);
+    // A model served by exactly one platform needs no choice; several do.
+    if (plats.length === 1) {
+      const use = document.createElement("button");
+      use.className = "act";
+      use.textContent = "去试聊";
+      use.onclick = () => openInPlayground(name, plats[0]);
+      box.appendChild(use);
+    }
+    c3.appendChild(box);
+    tr.appendChild(c3);
+
+    tb.appendChild(tr);
+  }
+  tbl.appendChild(tb);
+  card.appendChild(tbl);
+  list.appendChild(card);
+}
 // ---- 试聊 ----
 
 // fillPlatformSelect rebuilds the dropdown only when the platform set changed.
