@@ -458,122 +458,395 @@ async function clearKey(p, accountOf, input, btn, status) {
   }
 }
 
+// ---- 平台页 ----
+// 选中集合与展开集合是用户的操作，必须在轮询重建之间活下来，否则表格每 4 秒
+// 就把刚勾上的东西抹掉。testResults / testing 同理，它们在文件顶部声明。
+const platSelected = new Set();
+const platExpanded = new Set();
+let platSig = "";
+
+// platformRenderSig summarises everything the platform page draws. When it is
+// unchanged the page is left alone instead of rebuilt, which is what keeps focus
+// in the key box, the account picker and a half-scrolled table across polls.
+function platformRenderSig(ps) {
+  const rows = ps.map((p) => [p.name, p.enabled, p.has_key, p.key_source, p.status,
+    (p.models || []).length, p.session ? (p.session.readable ? p.session.cookie_count : -1) : 0].join(":"));
+  const tests = [...testResults.keys()].sort()
+    .map((k) => k + "@" + testResults.get(k).at + (testResults.get(k).ok ? "+" : "-")).join(",");
+  return [rows.join("|"), [...platSelected].sort().join(","), [...platExpanded].sort().join(","),
+    [...testing].sort().join(","), tests,
+    (state && (state.sealer || "")) + ":" + (state && state.login ? state.login.state + (state.login.platform || "") : ""),
+  ].join("#");
+}
+
+// platCredential names where a platform's UPSTREAM credential comes from. The
+// key itself never reaches the page; only this label does.
+function platCredential(p) {
+  if (p.is_web) return sessionTag(p);
+  if (!p.has_key) return tag("未配置", "warn");
+  return tag(p.key_source === "config" ? "config.yaml" : "本机加密", "ok");
+}
+
+// platLatency is the 延迟 cell: the last probe result, or 未测试. Results live
+// in memory only, so a reload honestly shows 未测试 again.
+function platLatency(p) {
+  const td = document.createElement("td");
+  td.className = "ms";
+  if (testing.has(p.name)) { td.textContent = "测试中…"; return td; }
+  const res = testResults.get(p.name);
+  if (!res) { td.textContent = "未测试"; return td; }
+  td.className = "ms " + (res.ok ? latencyClass(res.ms) : "r");
+  td.textContent = res.ok ? res.ms + " ms" : "失败";
+  td.title = res.ok ? (res.text || "") : (res.error || "");
+  return td;
+}
+
+// platformToolbar is the batch bar above the table. Every batch action is
+// deliberately sequential: these are live upstream calls and a burst is the
+// fastest way to get rate-limited by the provider being tested.
+function platformToolbar(ps) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const bar = document.createElement("div");
+  bar.className = "row";
+
+  const title = document.createElement("div");
+  title.className = "name";
+  title.style.flex = "1 1 auto";
+  title.textContent = "平台 / 渠道";
+  bar.appendChild(title);
+
+  const note = document.createElement("span");
+  note.className = "sub";
+  note.id = "platBatchNote";
+  note.textContent = platSelected.size ? "已选 " + platSelected.size + " 个" : "勾选左侧方框可用批量操作";
+  bar.appendChild(note);
+
+  const bt = document.createElement("button");
+  bt.className = "act";
+  bt.textContent = "批量测试";
+  bt.onclick = () => batchTestSelected(bt);
+  bar.appendChild(bt);
+
+  const bc = document.createElement("button");
+  bc.className = "act";
+  bc.textContent = "批量复制接入";
+  bc.onclick = () => batchCopySelected(bc);
+  bar.appendChild(bc);
+
+  const bd = document.createElement("button");
+  bd.className = "act";
+  bd.textContent = "批量删除本地 key";
+  bd.onclick = () => batchClearSelected(bd);
+  bar.appendChild(bd);
+
+  const bl = document.createElement("button");
+  bl.className = "act";
+  bl.textContent = "清空选择";
+  bl.onclick = () => { platSelected.clear(); platSig = ""; renderPlatforms(); };
+  bar.appendChild(bl);
+
+  card.appendChild(bar);
+  return card;
+}
+
+function platformRow(p) {
+  const tr = document.createElement("tr");
+
+  const c0 = document.createElement("td");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = platSelected.has(p.name);
+  cb.title = "选择 " + p.name;
+  // Changing the selection updates only the count and the header box: a full
+  // re-render here would close the detail panel the user may be working in.
+  cb.onchange = () => {
+    if (cb.checked) platSelected.add(p.name); else platSelected.delete(p.name);
+    const note = $("#platBatchNote");
+    if (note) note.textContent = platSelected.size ? "已选 " + platSelected.size + " 个" : "勾选左侧方框可用批量操作";
+    const all = $("#platAll");
+    if (all) all.checked = (state.platforms || []).every((x) => platSelected.has(x.name));
+  };
+  c0.appendChild(cb);
+  tr.appendChild(c0);
+
+  const c1 = document.createElement("td");
+  c1.style.fontWeight = "600";
+  c1.textContent = p.name;
+  tr.appendChild(c1);
+
+  const c2 = document.createElement("td");
+  c2.className = "sub";
+  c2.textContent = p.type;
+  tr.appendChild(c2);
+
+  const c3 = document.createElement("td");
+  c3.appendChild(tag(p.enabled ? "可用" : "未配置", p.enabled ? "ok" : "warn"));
+  tr.appendChild(c3);
+
+  const c4 = document.createElement("td");
+  c4.className = "sub";
+  c4.textContent = (p.models && p.models.length) ? String(p.models.length) + " 个" : "透传";
+  tr.appendChild(c4);
+
+  const c5 = document.createElement("td");
+  c5.appendChild(platCredential(p));
+  tr.appendChild(c5);
+
+  tr.appendChild(platLatency(p));
+
+  const c7 = document.createElement("td");
+  const box = document.createElement("div");
+  box.className = "row";
+  const det = document.createElement("button");
+  det.className = "act";
+  det.textContent = platExpanded.has(p.name) ? "收起" : "详情";
+  det.onclick = () => {
+    if (platExpanded.has(p.name)) platExpanded.delete(p.name); else platExpanded.add(p.name);
+    platSig = "";
+    renderPlatforms();
+  };
+  box.appendChild(det);
+
+  const tbtn = document.createElement("button");
+  tbtn.className = "act";
+  tbtn.textContent = "测试";
+  tbtn.disabled = !p.enabled || testing.has(p.name);
+  tbtn.onclick = () => runTest(p.name, tbtn, false);
+  box.appendChild(tbtn);
+
+  const cp = document.createElement("button");
+  cp.className = "act";
+  cp.textContent = "复制地址";
+  cp.onclick = () => copyToClipboard(clientBase(p), cp);
+  box.appendChild(cp);
+
+  c7.appendChild(box);
+  tr.appendChild(c7);
+  return tr;
+}
+
+// platformDetail is the expandable row: everything the old card carried, kept
+// because the key box, the upstream warning and the login controls are what the
+// operator actually needs once a row looks wrong.
+function platformDetail(p) {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 8;
+  td.style.background = "var(--bg-2)";
+
+  const cli = document.createElement("div");
+  cli.className = "sub";
+  cli.textContent = "客户端连网关: " + clientBase(p);
+  td.appendChild(cli);
+
+  const alt = dedicatedBase(p);
+  if (alt) {
+    const a = document.createElement("div");
+    a.className = "sub";
+    a.textContent = "独立端口: " + alt;
+    td.appendChild(a);
+  }
+
+  td.appendChild(upstreamNote(p));
+
+  if (p.models && p.models.length) {
+    const m = document.createElement("div");
+    m.className = "sub";
+    m.textContent = "模型: " + p.models.join(", ");
+    td.appendChild(m);
+  }
+
+  if ((p.models || []).length > 1) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.marginTop = "8px";
+    const lab = document.createElement("span");
+    lab.className = "sub";
+    lab.textContent = "测试模型:";
+    row.appendChild(lab);
+    const sel = document.createElement("select");
+    sel.className = "inp";
+    sel.id = "testModel-" + p.name;
+    sel.dataset.testModel = p.name;
+    sel.title = "选择测试用的模型";
+    for (const m of p.models) {
+      const o = document.createElement("option");
+      o.value = m;
+      o.textContent = m;
+      sel.appendChild(o);
+    }
+    sel.value = testModels.get(p.name) || p.models[0];
+    sel.onchange = () => testModels.set(p.name, sel.value);
+    row.appendChild(sel);
+    td.appendChild(row);
+  }
+
+  if (p.is_web) {
+    if (p.recipe) {
+      const r = document.createElement("div");
+      r.className = "sub";
+      r.textContent = "登录页: " + p.recipe.login_url;
+      td.appendChild(r);
+    }
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.marginTop = "8px";
+    const login = document.createElement("button");
+    login.className = "act primary";
+    login.textContent = "登录";
+    login.disabled = !!(state.login && state.login.state === "running");
+    login.onclick = () => startLogin(p.name, login);
+    row.appendChild(login);
+    const out = document.createElement("button");
+    out.className = "act";
+    out.textContent = "清除登录";
+    out.onclick = () => logout(p.name);
+    row.appendChild(out);
+    td.appendChild(row);
+  }
+
+  if (p.can_edit_key) td.appendChild(keyEditor(p));
+
+  tr.appendChild(td);
+  return tr;
+}
+
+// batchNote writes the toolbar's status line without re-rendering the table.
+function batchNote(text) {
+  const note = $("#platBatchNote");
+  if (note) note.textContent = text;
+}
+
+async function batchTestSelected(btn) {
+  const ps = (state.platforms || []).filter((p) => platSelected.has(p.name));
+  if (!ps.length) { batchNote("先勾选至少一个平台"); return; }
+  const targets = ps.filter((p) => p.enabled && !testing.has(p.name));
+  if (!targets.length) { batchNote("选中的平台都不可用或正在测试"); return; }
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  for (let i = 0; i < targets.length; i++) {
+    batchNote("正在测试 " + targets[i].name + "（" + (i + 1) + "/" + targets.length + "）");
+    await runTest(targets[i].name, null, true);
+  }
+  btn.textContent = old;
+  btn.disabled = false;
+  // Render first, then write the summary: renderPlatforms rebuilds the toolbar,
+  // so a note written before it would be thrown away by the rebuild.
+  platSig = "";
+  renderPlatforms();
+  batchNote("已测试 " + targets.length + " 个平台");
+}
+
+async function batchCopySelected(btn) {
+  const ps = (state.platforms || []).filter((p) => platSelected.has(p.name));
+  if (!ps.length) { batchNote("先勾选至少一个平台"); return; }
+  const lines = ["# whalegate 接入地址（客户端 base_url）"];
+  for (const p of ps) {
+    lines.push(p.name + "\t" + clientBase(p));
+    const alt = dedicatedBase(p);
+    if (alt) lines.push(p.name + "（独立端口）\t" + alt);
+  }
+  copyToClipboard(lines.join("\n"), btn);
+  batchNote("已复制 " + ps.length + " 个平台的接入地址");
+}
+
+async function batchClearSelected(btn) {
+  const ps = (state.platforms || []).filter((p) => platSelected.has(p.name) &&
+    p.key_source === "vault" && p.can_edit_key && (p.accounts || 1) <= 1);
+  if (!ps.length) { batchNote("选中的平台里没有可批量删除的本机 key（config.yaml 与多账号平台不在此列）"); return; }
+  if (!confirm("删除选中的 " + ps.length + " 个平台保存在本机的上游 Key？config.yaml 里的不受影响。")) return;
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "删除中…";
+  const failed = [];
+  for (const p of ps) {
+    const acct = (p.account_labels && p.account_labels[0]) || "";
+    try {
+      await api("/api/keys?platform=" + encodeURIComponent(p.name) +
+        "&account=" + encodeURIComponent(acct), { method: "DELETE" });
+      keyDrafts.delete(p.name);
+    } catch (e) {
+      failed.push(p.name + ": " + e.message);
+    }
+  }
+  btn.textContent = old;
+  btn.disabled = false;
+  platSig = "";
+  await refresh();
+  batchNote(failed.length ? "部分失败：" + failed.join("；") : "已删除 " + ps.length + " 个本地 key");
+}
+
 function renderPlatforms() {
   const root = $("#platforms");
   // A poll must not tear down an input the user is typing into; the draft map
   // restores the text, but the caret would jump. Defer until it loses focus.
   const active = document.activeElement;
   if (active && active.dataset && active.dataset.keyInput) return;
-  root.innerHTML = "";
-  if (!state || !state.platforms.length) {
+  const ps = (state && state.platforms) || [];
+  if (!ps.length) {
     root.innerHTML = '<div class="empty">没有配置任何平台</div>';
     return;
   }
+  const sig = platformRenderSig(ps);
+  if (sig === platSig && $("#platTableBody")) return;
+  platSig = sig;
+
+  // 选中集合里可能残留已被删掉的平台名，先清掉，否则计数会对不上。
+  for (const n of [...platSelected]) {
+    if (!ps.some((p) => p.name === n)) platSelected.delete(n);
+  }
+  for (const n of [...platExpanded]) {
+    if (!ps.some((p) => p.name === n)) platExpanded.delete(n);
+  }
+
+  root.innerHTML = "";
   const vw = vaultWarning();
   if (vw) root.appendChild(vw);
-  for (const p of state.platforms) {
-    const card = document.createElement("div");
-    card.className = "card";
+  root.appendChild(platformToolbar(ps));
 
-    const top = document.createElement("div");
-    top.className = "plat";
+  const wrap = document.createElement("div");
+  wrap.className = "card reqwrap";
+  const tbl = document.createElement("table");
+  tbl.className = "tbl";
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
 
-    const left = document.createElement("div");
-    left.style.flex = "1 1 auto";
-    const name = document.createElement("div");
-    name.className = "name";
-    name.textContent = p.name;
-    left.appendChild(name);
+  const thAll = document.createElement("th");
+  thAll.style.width = "26px";
+  const all = document.createElement("input");
+  all.type = "checkbox";
+  all.id = "platAll";
+  all.title = "全选";
+  all.checked = ps.every((p) => platSelected.has(p.name));
+  all.onchange = () => {
+    if (all.checked) ps.forEach((p) => platSelected.add(p.name));
+    else platSelected.clear();
+    platSig = "";
+    renderPlatforms();
+  };
+  thAll.appendChild(all);
+  hr.appendChild(thAll);
 
-    const sub = document.createElement("div");
-    sub.className = "sub";
-    sub.textContent = p.type + " · 上游 " + (p.is_web ? "(配方内置端点)" : (p.base_url || "(未设置)"));
-    left.appendChild(sub);
-
-    const cli = document.createElement("div");
-    cli.className = "sub";
-    cli.textContent = "客户端连网关: " + clientBase(p);
-    left.appendChild(cli);
-    left.appendChild(upstreamNote(p));
-
-    if (p.models && p.models.length) {
-      const m = document.createElement("div");
-      m.className = "sub";
-      m.textContent = "模型: " + p.models.join(", ");
-      left.appendChild(m);
-    }
-    if (p.is_web && p.recipe) {
-      const r = document.createElement("div");
-      r.className = "sub";
-      r.textContent = "登录页: " + p.recipe.login_url;
-      left.appendChild(r);
-    }
-    top.appendChild(left);
-
-    const right = document.createElement("div");
-    right.className = "row";
-    right.style.justifyContent = "flex-end";
-
-    if (!p.enabled) {
-      const unavailable = document.createElement("div");
-      unavailable.className = "sub";
-      unavailable.style.color = "#f0b35a";
-      unavailable.textContent = "未配置 · " + (p.status_message || "请填入 API Key");
-      left.appendChild(unavailable);
-      right.appendChild(tag("未配置", "warn"));
-    } else {
-      right.appendChild(tag("可用", "ok"));
-    }
-
-    if (p.is_web) {
-      right.appendChild(sessionTag(p));
-      const login = document.createElement("button");
-      login.className = "act primary";
-      login.textContent = "登录";
-      login.disabled = !!(state.login && state.login.state === "running");
-      login.onclick = () => startLogin(p.name, login);
-      right.appendChild(login);
-
-      const out = document.createElement("button");
-      out.className = "act";
-      out.textContent = "清除";
-      out.onclick = () => logout(p.name);
-      right.appendChild(out);
-    }
-
-    const testWrap = document.createElement("span");
-    testWrap.className = "row";
-    if ((p.models || []).length > 1) {
-      const sel = document.createElement("select");
-      sel.className = "inp";
-      sel.id = "testModel-" + p.name;
-      sel.dataset.testModel = p.name;
-      sel.title = "选择测试用的模型";
-      for (const m of p.models) {
-        const o = document.createElement("option");
-        o.value = m;
-        o.textContent = m;
-        sel.appendChild(o);
-      }
-      sel.value = testModels.get(p.name) || p.models[0];
-      sel.onchange = () => testModels.set(p.name, sel.value);
-      testWrap.appendChild(sel);
-    }
-    const test = document.createElement("button");
-    test.type = "button";
-    test.className = "act";
-    test.textContent = "测试";
-    test.disabled = !p.enabled;
-    test.onclick = () => runTest(p.name, test);
-    testWrap.appendChild(test);
-    right.appendChild(testWrap);
-
-    top.appendChild(right);
-    card.appendChild(top);
-
-    if (p.can_edit_key) card.appendChild(keyEditor(p));
-    root.appendChild(card);
+  for (const h of ["平台", "类型", "状态", "模型", "凭据", "延迟", "操作"]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    hr.appendChild(th);
   }
+  thead.appendChild(hr);
+  tbl.appendChild(thead);
+
+  const tb = document.createElement("tbody");
+  tb.id = "platTableBody";
+  for (const p of ps) {
+    tb.appendChild(platformRow(p));
+    if (platExpanded.has(p.name)) tb.appendChild(platformDetail(p));
+  }
+  tbl.appendChild(tb);
+  wrap.appendChild(tbl);
+  root.appendChild(wrap);
+
   if (state.login) {
     const card = document.createElement("div");
     card.className = "card";
@@ -587,10 +860,9 @@ function renderPlatforms() {
     span.textContent = state.login.message || "";
     line.appendChild(span);
     card.appendChild(line);
-    $("#platforms").appendChild(card);
+    root.appendChild(card);
   }
 }
-
 // ---- 接入链路：添加上游 → 测试连接 → 对外模型 → 网关 Key → 客户端配置 → 日志 ----
 
 // clientBase is the base URL a client must be pointed at to reach one platform
