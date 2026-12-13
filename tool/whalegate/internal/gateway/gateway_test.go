@@ -130,6 +130,40 @@ func TestUnconfiguredPlatformIsVisibleButUnavailable(t *testing.T) {
 	}
 }
 
+func TestRootRedirectsToConsole(t *testing.T) {
+	cfg := baseConfig(config.Platform{
+		Name: "missing", Type: "openai_chat", BaseURL: "https://example.invalid/v1",
+		Keys: []string{"LOCAL"}, Disabled: true, DisabledReason: "no api_key",
+	})
+	s := newTestServer(t, cfg)
+
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Host = "127.0.0.1:8787"
+	s.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/console/" {
+		t.Fatalf("root status=%d location=%q, want 302 to /console/", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// The console itself must still serve, or the redirect points at a 404.
+	page := httptest.NewRecorder()
+	pr := httptest.NewRequest(http.MethodGet, "/console/", nil)
+	pr.Host = "127.0.0.1:8787"
+	s.Handler().ServeHTTP(page, pr)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<html") {
+		t.Fatalf("console status=%d, want 200 with the embedded page", page.Code)
+	}
+
+	// Everything that is not the root keeps answering with the platform error.
+	other := httptest.NewRecorder()
+	or := httptest.NewRequest(http.MethodGet, "/nope", nil)
+	or.Host = "127.0.0.1:8787"
+	s.Handler().ServeHTTP(other, or)
+	if other.Code != http.StatusNotFound || !strings.Contains(other.Body.String(), "unknown_path") {
+		t.Fatalf("unknown path status=%d body=%s", other.Code, other.Body.String())
+	}
+}
+
 func TestResponsesStreamEndToEnd(t *testing.T) {
 	up := fakeResponsesUpstream(t)
 	defer up.Close()

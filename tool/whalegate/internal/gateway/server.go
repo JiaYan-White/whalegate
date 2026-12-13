@@ -299,6 +299,12 @@ func (s *Server) DedicatedHandler(route *platformRoute) http.Handler {
 // handlePlatformRoot routes /p/<name>/v1/...
 func (s *Server) handlePlatformRoot(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	// A bare "/" is someone typing the address or clicking the address the app
+	// printed; answering it with a 404 about a missing /p/ segment helps nobody.
+	if path == "/" {
+		http.Redirect(w, r, "/console/", http.StatusFound)
+		return
+	}
 	if !strings.HasPrefix(path, "/p/") {
 		writeError(w, http.StatusNotFound, "unknown_path", "not found")
 		return
