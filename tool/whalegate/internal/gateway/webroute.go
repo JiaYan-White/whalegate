@@ -53,6 +53,55 @@ func originOf(raw string) string {
 	return raw
 }
 
+// sessionDirCandidates lists the directories the session store may live in,
+// most preferred first. An explicit session_dir wins; otherwise the per-user
+// locations are tried in order, ending beside the executable so a locked-down,
+// roaming or sandboxed profile can still store a credential rather than failing
+// outright. openVault and the local-token store share this list so both end up
+// in the same directory (tokens.json beside secrets/).
+func sessionDirCandidates(explicit string) []string {
+	if explicit != "" {
+		return []string{explicit}
+	}
+	var out []string
+	if base, err := os.UserConfigDir(); err == nil {
+		out = append(out, filepath.Join(base, "whalegate"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, filepath.Join(home, ".whalegate"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, filepath.Join(filepath.Dir(exe), ".whalegate"))
+	}
+	return out
+}
+
+// prepareDir creates dir and proves a file can actually be written inside it.
+//
+// MkdirAll succeeding is not proof of writability: a sandboxed, roaming or
+// ACL-restricted profile can allow creating a directory and still refuse every
+// file inside it. Without this probe the gateway would settle on such a
+// directory and then fail on the first credential or token save, which is the
+// confusing failure this fallback chain exists to avoid.
+func prepareDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".whalegate-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if cerr := f.Close(); cerr != nil {
+		os.Remove(name)
+		return cerr
+	}
+	if err := os.Remove(name); err != nil {
+		return err
+	}
+	return nil
+}
+
 // openVault prepares the encrypted cookie store.
 //
 // The default location is per-user application data, not the working directory:
@@ -76,26 +125,13 @@ func (s *Server) openVault() error {
 	// in order. A machine where %AppData% is read-only (locked-down or roaming
 	// profile) must still be able to store a key, so the last candidate sits
 	// beside the config file rather than failing outright.
-	candidates := []string{}
-	if s.cfg.SessionDir != "" {
-		candidates = append(candidates, s.cfg.SessionDir)
-	} else {
-		if base, err := os.UserConfigDir(); err == nil {
-			candidates = append(candidates, filepath.Join(base, "whalegate"))
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			candidates = append(candidates, filepath.Join(home, ".whalegate"))
-		}
-		// Last resort: beside the executable, which is also where the config
-		// usually lives. A locked-down, roaming or sandboxed profile can deny
-		// every per-user location above, and the process must still be able to
-		// store a key rather than failing outright.
-		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), ".whalegate"))
-		}
-	}
+	candidates := sessionDirCandidates(s.cfg.SessionDir)
 	var lastErr error
 	for _, dir := range candidates {
+		if err := prepareDir(dir); err != nil {
+			lastErr = err
+			continue
+		}
 		vault, err := session.OpenVault(dir, session.NewSealer())
 		if err != nil {
 			lastErr = err

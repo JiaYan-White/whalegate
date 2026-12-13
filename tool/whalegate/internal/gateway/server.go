@@ -54,6 +54,10 @@ type Server struct {
 	logbuf *logbuf.Buffer
 	// reqlog keeps recent proxied requests for the console's request table.
 	reqlog *requestLog
+	// tokens holds client keys issued from the console. It is consulted on every
+	// request, so adding or removing one takes effect without a restart. nil when
+	// the store could not be opened, in which case config keys still work.
+	tokens *tokenStore
 	// version is reported by the console and /healthz.
 	version string
 	// console serves the local management API.
@@ -121,6 +125,11 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		// A broken vault must not stop the API-key platforms from working: the
 		// web platforms degrade to "needs login" and everything else runs.
 		log.Warn("session store unavailable", "err", err)
+	}
+	if err := s.openTokenStore(); err != nil {
+		// Like the vault: a store that cannot be opened must not stop the
+		// platforms whose keys come from config.yaml.
+		log.Warn("token store unavailable", "err", err)
 	}
 	for i := range cfg.Platforms {
 		p := &cfg.Platforms[i]
@@ -363,9 +372,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 	}
 }
 
-// authenticate checks the bearer token (or x-api-key) against the platform keys.
+// authenticate checks the bearer token (or x-api-key) against the keys the
+// config declares for this platform plus every token the console has issued
+// since startup. The dynamic set is consulted on each request, so adding or
+// removing a token takes effect immediately, with no restart.
 func (s *Server) authenticate(r *http.Request, route *platformRoute) bool {
-	if len(route.keys) == 0 {
+	// A platform with no config keys is open only while no token applies to it;
+	// once the user issues one, presenting it becomes mandatory.
+	if len(route.keys) == 0 && (s.tokens == nil || !s.tokens.hasAny(route.cfg.Name)) {
 		return true
 	}
 	token := bearerToken(r)
@@ -375,6 +389,13 @@ func (s *Server) authenticate(r *http.Request, route *platformRoute) bool {
 	b := []byte(token)
 	for _, k := range route.keys {
 		if subtle.ConstantTimeCompare(b, k) == 1 {
+			return true
+		}
+	}
+	if s.tokens != nil {
+		if id, ok := s.tokens.match(route.cfg.Name, b); ok {
+			// Best effort: a usage timestamp is not worth failing a request for.
+			s.tokens.touch(id)
 			return true
 		}
 	}

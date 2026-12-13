@@ -108,6 +108,7 @@ func (c *console) mount(mux *http.ServeMux) {
 	mux.HandleFunc("/api/logs", loopbackOnly(c.handleLogs))
 	mux.HandleFunc("/api/requests", loopbackOnly(c.handleRequests))
 	mux.HandleFunc("/api/keys", loopbackOnly(c.handleKeys))
+	mux.HandleFunc("/api/tokens", loopbackOnly(c.handleTokens))
 	mux.HandleFunc("/api/login", loopbackOnly(c.handleLogin))
 	mux.HandleFunc("/api/logout", loopbackOnly(c.handleLogout))
 	mux.HandleFunc("/api/test", loopbackOnly(c.handleTest))
