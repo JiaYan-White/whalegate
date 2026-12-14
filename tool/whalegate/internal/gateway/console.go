@@ -3,7 +3,10 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,20 +118,69 @@ func (c *console) mount(mux *http.ServeMux) {
 }
 
 // loopbackOnly rejects console requests that did not arrive on the loopback
-// listener. The gateway is a local tool; exposing its control surface to the LAN
-// would hand anyone on the network the ability to start login flows.
+// listener, and hardens the control surface against browser-driven attacks.
+//
+// A loopback listener is not enough on its own: any page open in the user's
+// browser can reach 127.0.0.1, so a hostile site (or a DNS-rebinding host) could
+// otherwise POST to /api/keys and swap the stored key. Two checks close that gap:
+//
+//   - any Origin the browser attaches must itself be loopback, and
+//   - state-changing methods must carry the X-Whalegate: 1 header, which a plain
+//     no-cors/text-plain cross-origin request cannot set without a CORS preflight
+//     that this server never grants.
 func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if i := lastColon(host); i >= 0 {
-			host = host[:i]
-		}
-		if host != "127.0.0.1" && host != "localhost" && host != "[::1]" && host != "::1" {
+		if !loopbackHost(r.Host) {
 			writeError(w, http.StatusForbidden, "loopback_only", "the console is only reachable on loopback")
 			return
 		}
+		if origin := r.Header.Get("Origin"); origin != "" && !loopbackOrigin(origin) {
+			writeError(w, http.StatusForbidden, "bad_origin", "the console only accepts requests from its own page")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		default:
+			if r.Header.Get("X-Whalegate") != "1" {
+				writeError(w, http.StatusForbidden, "missing_console_header",
+					"state-changing console requests must send X-Whalegate: 1")
+				return
+			}
+		}
 		next(w, r)
 	}
+}
+
+// loopbackHost reports whether host (with any port stripped) is a loopback name.
+//
+// The split is net.SplitHostPort rather than the last-colon heuristic the rest
+// of this file uses: a bare "::1" has no port to strip, and cutting at its last
+// colon leaves ":", which matched no branch — the IPv6 literal was listed as
+// allowed yet could never pass.
+func loopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	// Accept any loopback address (127.0.0.0/8, ::1) rather than only the
+	// 127.0.0.1 spelling the console is usually printed with.
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return strings.EqualFold(host, "localhost")
+}
+
+// loopbackOrigin reports whether an Origin header points at a loopback page,
+// regardless of port. A bare or unparsable value (including "null") is not
+// loopback.
+func loopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	return loopbackHost(u.Host)
 }
 
 func lastColon(s string) int {

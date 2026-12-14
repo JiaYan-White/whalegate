@@ -301,8 +301,23 @@ const probeResults = new Map();
 // dropdown would jump back to the first model mid-selection.
 const testModels = new Map();
 
+// consoleFetch is the one place console requests go through, so the CSRF header
+// cannot be forgotten at a call site. The gateway refuses a state-changing
+// /api/* request without X-Whalegate: 1: a hostile page can make a simple
+// cross-origin POST, but it cannot add a custom header without a CORS preflight
+// this server never grants. GET/HEAD stay bare — the page polls them constantly
+// and they change nothing.
+function consoleFetch(path, opts) {
+  opts = opts || {};
+  const method = (opts.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    opts.headers = Object.assign({}, opts.headers, { "X-Whalegate": "1" });
+  }
+  return fetch(path, opts);
+}
+
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const r = await consoleFetch(path, opts);
   if (!r.ok) {
     let msg = r.status + " " + r.statusText;
     try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {}
@@ -1543,7 +1558,7 @@ function fmtWhen(s) {
 // structured error carries that. It stays separate so api() keeps behaving the
 // same for every other page.
 async function apiTokens(path, opts) {
-  const r = await fetch(path, opts);
+  const r = await consoleFetch(path, opts);
   const body = await r.json().catch(() => null);
   if (!r.ok) {
     const e = body && body.error ? body.error : null;

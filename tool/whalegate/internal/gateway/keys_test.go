@@ -55,6 +55,9 @@ func consoleRequest(t *testing.T, s *Server, method, target string, body string)
 	r.Host = "127.0.0.1:8787"
 	// The client-facing key the config declares; console routes ignore it.
 	r.Header.Set("Authorization", "Bearer LOCAL")
+	// Console state-changing routes require this header; harmless on GET and on
+	// the /p/ proxy routes exercised through the same helper.
+	r.Header.Set("X-Whalegate", "1")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, r)
 	return rec
