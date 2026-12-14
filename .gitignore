@@ -29,3 +29,8 @@ desktop.ini
 # --- 开发用会话目录 ---
 # .dev-config.yaml 把 session_dir 指到这里，里面是本机加密凭据与令牌。
 .dev-sessions/
+
+# --- 一次性工具报告 ---
+# acl-recovery 是排查 Windows ACL 时留下的 JSONL 报告，属一次性的诊断产物，
+# 没有复现价值，不入库。文件本身留在本机，不删。
+tool/acl-recovery/*.jsonl
