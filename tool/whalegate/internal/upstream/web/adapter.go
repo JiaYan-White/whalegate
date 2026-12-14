@@ -138,6 +138,9 @@ func conversationKey(req *ir.Request) string {
 
 // Stream performs a streaming turn.
 func (a *Adapter) Stream(ctx context.Context, req *ir.Request, cred upstream.Credential, emit func(*ir.Event) error) (*upstream.Result, error) {
+	if a.Recipe.Unimplemented != "" {
+		return nil, fmt.Errorf("web: platform %q is not usable yet: %s", a.Platform, a.Recipe.Unimplemented)
+	}
 	cookies, sess, err := a.credentialCookies(cred)
 	if err != nil {
 		return nil, err

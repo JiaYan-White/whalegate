@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"whalegate/internal/config"
 	"whalegate/internal/ir"
 )
 
@@ -245,9 +246,17 @@ func TestConversationKeyUsesPreviousResponseId(t *testing.T) {
 	}
 }
 
-// TestKnownRecipesRenderable proves every built-in recipe is a valid body template:
-// a shipped recipe that cannot render is a broken platform, and this catches it
-// before a user does.
+// TestKnownRecipesRenderable proves every built-in recipe is either usable or
+// explicitly marked unusable.
+//
+// The rule is deliberately two-sided. A recipe that claims to work must have a
+// login target, a cookie domain and a body that actually renders — a shipped
+// recipe that cannot render is a broken platform, and this catches it before a
+// user does. A recipe that is marked Unimplemented must NOT carry a chat path or
+// a body: keeping a plausible-looking path on a platform whose real protocol is
+// unknown is how a reader mistakes a guess for an integration. It must still name
+// a login URL and a cookie domain, because capturing the login is the one thing
+// such a recipe legitimately does.
 func TestKnownRecipesRenderable(t *testing.T) {
 	req := &ir.Request{
 		Model: "m",
@@ -256,11 +265,45 @@ func TestKnownRecipesRenderable(t *testing.T) {
 	}
 	for _, name := range KnownNames() {
 		r, _ := Known(name)
-		if r.ChatPath == "" || r.LoginURL == "" || len(r.CookieDomains) == 0 {
+		if r.LoginURL == "" || len(r.CookieDomains) == 0 {
 			t.Fatalf("recipe %s is incomplete: %+v", name, r)
+		}
+		if r.Unimplemented != "" {
+			if r.ChatPath != "" || r.Body != "" {
+				t.Fatalf("recipe %s is marked unimplemented but still carries a chat path/body: %+v", name, r)
+			}
+			continue
+		}
+		if r.ChatPath == "" || r.Body == "" {
+			t.Fatalf("recipe %s has no chat path or body and is not marked unimplemented: %+v", name, r)
 		}
 		if _, err := renderBody(r.Body, req, "conv"); err != nil {
 			t.Fatalf("recipe %s body does not render: %v", name, err)
 		}
+	}
+}
+
+// TestEveryRecipeIsAWebSession pins the link between the recipe registry and the
+// config package's idea of a web platform.
+//
+// These two lists used to be maintained by hand — the registry in this package
+// and a hardcoded `Type == "doubao_web" || Type == "workbuddy"` in config — and a
+// platform omitted from the config side did not merely lose a label: config
+// demanded a base_url it did not have, refused it a vault, and the console's
+// login handler rejected it as "not a web platform". Registering from init makes
+// that drift impossible, and this test fails loudly if the registration is ever
+// dropped.
+func TestEveryRecipeIsAWebSession(t *testing.T) {
+	for _, name := range KnownNames() {
+		p := &config.Platform{Name: name, Type: name}
+		if !p.IsWebSession() {
+			t.Fatalf("recipe %q is registered but config does not treat type %q as a web session", name, name)
+		}
+	}
+	// A type with no recipe must not be treated as one: config would then skip
+	// the base_url requirement and open a vault for a platform that has no way to
+	// use either.
+	if (&config.Platform{Name: "x", Type: "no_such_recipe_type"}).IsWebSession() {
+		t.Fatal("an unknown type must not be treated as a web session")
 	}
 }

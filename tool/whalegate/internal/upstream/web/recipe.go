@@ -13,6 +13,18 @@
 // obtained legitimately, not a way around a paid tier.
 package web
 
+import "whalegate/internal/config"
+
+// init publishes every built-in recipe name to the config package, so that
+// "is this platform a web session?" is answered by this registry instead of a
+// second hand-maintained list in config. Adding a recipe below is then enough to
+// make a platform of that type behave like a web session everywhere.
+func init() {
+	for name := range known {
+		config.RegisterWebSessionType(name)
+	}
+}
+
 // Recipe describes how to talk to one web platform.
 //
 // It is deliberately declarative. The fields below cover the shapes seen in
@@ -56,6 +68,13 @@ type Recipe struct {
 
 	// UserAgent is replayed when the login did not record one.
 	UserAgent string `yaml:"user_agent,omitempty"`
+
+	// Unimplemented, when non-empty, marks a recipe whose request shape is known
+	// to be wrong or unknown. The adapter refuses the turn with this text instead
+	// of sending a request that would fail as a mystery 404. It exists so a
+	// half-mapped platform can still be configured for its LOGIN (cookies are
+	// captured and ready) without pretending its chat path works.
+	Unimplemented string `yaml:"unimplemented,omitempty"`
 }
 
 // ResponseMap locates the pieces of a platform's reply.
@@ -128,24 +147,37 @@ var known = map[string]Recipe{
 	},
 
 	"workbuddy": {
-		// TODO(verify): WorkBuddy's web client is behind a Tencent login. The
-		// path below is a placeholder: confirm it from the browser's network panel.
-		ChatPath: "/api/agent/chat",
-		Stream:   true,
-		Body:     `{"query":{{text}},"session_id":{{conversation?}}}`,
-		Response: ResponseMap{
-			TextPath:   "data.answer",
-			DeltaPath:  "data.delta",
-			FinishPath: "data.done",
-			ErrorPath:  "msg",
-			DoneMarker: "[DONE]",
-		},
-		LoginURL:        "https://workbuddy.qq.com/",
-		CookieDomains:   []string{"qq.com"},
-		CheckURL:        "https://workbuddy.qq.com/api/user",
-		RequiredCookies: []string{"uin"},
+		// NOT IMPLEMENTED. Verified against the live site on 2026-12-15; the
+		// previous entry here was fiction in every field, so it was replaced with
+		// what the site actually does and left explicitly unusable.
+		//
+		// What is verified:
+		//   - workbuddy.qq.com does not serve this product. It 302-redirects to
+		//     www.workbuddy.cn (a marketing page); the app itself is at
+		//     https://www.workbuddy.cn/app, assets on static.workbuddy.cn.
+		//   - Cookies that matter live on workbuddy.cn, not qq.com. There is no
+		//     "uin" cookie to require; the old RequiredCookies entry would have
+		//     rejected every real login.
+		//   - The app does NOT post a prompt to a chat endpoint. It is an ACP
+		//     (Agent Client Protocol) client: it mints a credential with
+		//     POST /im/api/buddy/session/acp-credential, then opens an SSE stream
+		//     at the returned endpoint + "/acp" carrying `Acp-Connection-Id`,
+		//     `Authorization: Bearer <token>` and `Last-Event-ID`, bootstrapping
+		//     the turn with a POST to "/acp/bootstrap". History is read from
+		//     <endpoint>/api/session/messages.
+		//
+		// A single JSON POST plus one text path cannot express that, so this
+		// recipe is deliberately left without a ChatPath and marked
+		// Unimplemented: configuring the platform captures the login (useful, and
+		// the cookies are exactly what an ACP adapter will need) but any chat
+		// attempt reports why instead of emitting a bare 404.
+		Unimplemented: "workbuddy 走的是 ACP 协议（SSE + Acp-Connection-Id + bearer 令牌），" +
+			"不是单次 JSON POST，网页会话 recipe 表达不了；需要专门的 ACP 适配器，登录已可用",
+		LoginURL:      "https://www.workbuddy.cn/app",
+		CookieDomains: []string{"workbuddy.cn"},
 		Headers: map[string]string{
-			"Referer": "https://workbuddy.qq.com/",
+			"Referer": "https://www.workbuddy.cn/app",
+			"Origin":  "https://www.workbuddy.cn",
 		},
 	},
 }

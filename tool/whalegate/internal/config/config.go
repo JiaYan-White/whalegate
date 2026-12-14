@@ -142,10 +142,34 @@ func (p *Platform) Ref(a *Account) string {
 	return p.Name
 }
 
+// webSessionTypes is the set of platform types that authenticate with a cookie
+// jar instead of an API key.
+//
+// It is seeded with the recipes compiled into this build and filled further by
+// the web package's init through RegisterWebSessionType. The indirection exists
+// because config cannot import the web adapter (the adapter transitively imports
+// config, so a direct import would be a cycle), yet getting this set wrong is
+// not a soft failure: a web platform missing from it has a base_url demanded, is
+// denied a vault, and is refused by the login handler — all for a platform that
+// would have worked. Registering from the recipe registry keeps the two lists
+// from drifting apart.
+var webSessionTypes = map[string]bool{
+	"doubao_web": true,
+	"workbuddy":  true,
+}
+
+// RegisterWebSessionType marks a platform type as cookie-authenticated. It is
+// called from the web recipe registry's init, before any config is loaded.
+func RegisterWebSessionType(name string) {
+	if name != "" {
+		webSessionTypes[name] = true
+	}
+}
+
 // IsWebSession reports whether the platform authenticates with cookies rather
 // than an API key.
 func (p *Platform) IsWebSession() bool {
-	return p.Type == "doubao_web" || p.Type == "workbuddy"
+	return webSessionTypes[p.Type]
 }
 
 // Limits bounds concurrency. Zero means "use the built-in default".
