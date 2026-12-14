@@ -14,8 +14,10 @@ SHELL := /bin/bash
 ENV   := . ./scripts/env.sh
 
 # 发行版版本号：make release VERSION=0.2.0
-VERSION ?= 0.1.1
-RELEASE_DIR := ../whalegate-release
+VERSION ?= 0.1.2
+# 发行版放在仓库根，和 README 里写的位置一致；这里原来是 ../whalegate-release
+# （= tool/whalegate-release），于是同时存在两份 exe，谁新谁旧看不出来。
+RELEASE_DIR := ../../whalegate-release
 
 .PHONY: build test cover run release check vet fmt clean
 

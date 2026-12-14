@@ -31,7 +31,7 @@
 | `tool/acl-recovery/` | 一次 Windows ACL 修复工具留下的 JSONL 报告 |
 | `toolx/probe_toolx.exe` | 单独编译出来的探测小工具 |
 | `.dev-sessions/` | 开发实例的会话目录（DPAPI 加密的上游凭据 + `tokens.json`），**不能入库** |
-| `whalegate-release/` | 发行版：`whalegate.exe`（v0.1.0，15 MB）+ 精简配置 |
+| `whalegate-release/` | 发行版：`whalegate.exe`（v0.1.2，15 MB）+ 精简配置 |
 
 > 注意：`scripts/env.sh` 里原来写死了旧路径 `D:\beq\document\tool\.gopath`，
 > 搬家后 Go 找不到模块缓存，`go build` 会去联网下载然后超时失败。
@@ -134,10 +134,14 @@ go run ./cmd/gateway -headless -config config.yaml
 ## 配置
 
 - `config.example.yaml` —— 只有两个官方平台的干净示例，适合入门
-- `config.yaml` —— 实际在用的那份，挂了 10 个平台（kilo / pollinations /
+- `config.yaml` —— 实际在用的那份，挂了 11 个平台（kilo / pollinations /
   nvidia / nvidia-chat / ark / ark-responses / cf / openrouter / qianfan /
-  modelscope，智谱那段被注释掉了）
+  modelscope / workbuddy，智谱那段被注释掉了）
 - `whalegate-release/config.yaml` —— 发行版精简配置，4 个平台
+
+网页会话（B 类）不用填 `base_url`，也不用填真 key：`type` 就是
+`internal/upstream/web` 里的 recipe 名，在控制台点「登录」拉起真浏览器抓 cookie，
+存进 DPAPI vault。加一套网页平台只需要加一个 recipe，不用改 config 的校验逻辑。
 
 上游真 key 一律走环境变量 `${...}`，配置文件里不落明文：
 
@@ -158,9 +162,21 @@ export MODELSCOPE_API_KEY=...
 - `go build ./...` ✅ 通过
 - `go test ./...` ✅ 全绿（config / desktop / gateway / launcher / protocol×2 /
   session / upstream/web 都有测试，`ir`、`upstream`、`webui`、`cmd` 无测试）
-- 仓库是 git 了（12 笔提交，从 `bf96b46 baseline` 起），日常每步改动单独一笔
-- 发行版 `whalegate-release/whalegate.exe` 还是 12-11 20:51 的 v0.1.0，
-  **比现在的源码旧**，要最新的行为请自己 `go build`（`make release` 另说）
+- 仓库是 git 了（从 `bf96b46 baseline` 起），日常每步改动单独一笔
+- 发行版 `whalegate-release/whalegate.exe` 是 v0.1.2（12-15 重编），与当前源码
+  同步；`make release` 现在输出到这个位置（原来输出到 `tool/whalegate-release/`，
+  于是机器上同时存在两份 exe，看不出来谁新）
+- **网页会话只到「能登录」，没到「能对话」**：
+  - `doubao_web`：recipe 是按旧的页面结构写的，`/api/conversation/chat` 这类
+    路径**没有在活站上验证过**，接之前先核对。
+  - `workbuddy`：产品在 `www.workbuddy.cn/app`（`workbuddy.qq.com` 已 302 到营销
+    页）。它的对话是 **ACP over SSE**——先 `POST /im/api/buddy/session/acp-credential`
+    换凭据，再对 `<endpoint>/acp` 开流，要带 `Acp-Connection-Id` /
+    `Authorization` / `Last-Event-ID`，回合用 `/acp/bootstrap` 引导，历史在
+    `/api/session/messages`。recipe 的「单次 JSON POST 拿一段回复」表达不了这个
+    协议，所以它的 recipe 标了 `unimplemented`：请求会立刻返回一句人话错误，而不是
+    发一个必然 404 的请求。登录那一半是好的，抓到的 cookie 正是将来写 ACP 适配器
+    要用的东西。
 - `config.yaml` 里的域名有些看着不对劲（`open.DeepSeek.cn`、`api.kilo.ai`），
   像是做脱敏处理时替换过，接真上游前得逐条核对
 

@@ -239,3 +239,23 @@ platforms:
     models:
       - Qwen/Qwen3-235B-A22B-Instruct
       - deepseek-ai/DeepSeek-V4.1-Flash
+
+  # ===========================================================================
+  # 9) WorkBuddy 网页会话（B 类）—— 现在只能登录，不能对话
+  #    产品本体在 https://www.workbuddy.cn/app（workbuddy.qq.com 已 302 到营销页）。
+  #    它的对话是 ACP over SSE：先 POST /im/api/buddy/session/acp-credential 换
+  #    凭据，再对 <endpoint>/acp 开流，要带 Acp-Connection-Id / Authorization /
+  #    Last-Event-ID，回合用 /acp/bootstrap 引导。recipe 的「单次 JSON POST」
+  #    表达不了这个协议，所以 recipe 标了 Unimplemented —— 请求会立刻返回
+  #    「尚未实现」，而不是发一个必然 404 的请求让你以为是网关坏了。
+  #    之所以还留着：登录那一半是好的，抓到的 cookie 正是将来 ACP 适配器要用
+  #    的东西。不想要它可以把这一段整块注释掉。
+  # ===========================================================================
+  - name: workbuddy
+    type: workbuddy
+    profile: chrome_133
+    timeout: 600s
+    keys:
+      - sk-local-workbuddy
+    models:
+      - workbuddy-default

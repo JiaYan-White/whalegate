@@ -63,17 +63,36 @@ platforms:
       - claude-sonnet-4-5
       - claude-opus-4-1
 
-  # ---- B 类：网页会话（P2 实现，现在配置就会在启动时报错，故意留示例注释）----
+  # ---- B 类：网页会话 ---------------------------------------------------------
+  # 适配器、DPAPI vault、登录助手都已实现：`type` 就是 internal/upstream/web 里
+  # 的 recipe 名，不用填 base_url，也不用填 api_key —— 走控制台「登录」按钮抓
+  # 真实浏览器的 cookie。加一套网页平台 = 加一个 recipe，不需要改 config。
+  #
+  # 但两套 recipe 都还没在活站上验证过，所以默认注释掉。cookie 的寿命以天计，
+  # 过期要重新登录；验证通了再取消注释。
+  #
   # - name: doubao
   #   type: doubao_web
   #   profile: chrome_133
+  #   timeout: 600s
   #   keys:
   #     - sk-local-doubao-please-change
-  #   accounts:
-  #     - label: acct1
-  #       session_ref: doubao-default   # 由登录助手写入 DPAPI 后生成
   #   models:
   #     - doubao-seed-1.6
+  #
+  # workbuddy 只做到登录：产品在 www.workbuddy.cn/app，对话是 ACP over SSE
+  # （先换 acp-credential 再开流），现有 recipe 的单次 POST 表达不了，因此它的
+  # recipe 标了 unimplemented，请求会直接报「尚未实现」。留着是因为登录那一半
+  # 是好的，抓到的 cookie 正是将来 ACP 适配器要用的东西。
+  #
+  # - name: workbuddy
+  #   type: workbuddy
+  #   profile: chrome_133
+  #   timeout: 600s
+  #   keys:
+  #     - sk-local-workbuddy
+  #   models:
+  #     - workbuddy-default
 
   # ---- C 类：免 key 匿名上游（不用注册，直接就能跑）---------------------------
   # pollinations：连账号都不要，最适合当第一条验证通路。
