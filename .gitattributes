@@ -1,0 +1,16 @@
+# 统一行尾：检出时一律 LF，入库时也一律 LF。
+#
+# 为什么要写这一条：仓库里混着 5 个 CRLF 的 .go 文件（ir.go、responses 的
+# codec/decode_stream/encode/responses.go），gofmt 会把它们改成 LF。不先钉住
+# 行尾，每次 Windows 上重写都会产出成百行「只有 \r 差异」的伪 diff，真正的
+# 格式改动全被噪音淹没，review 也就没有意义了。
+#
+# 只影响文本文件；二进制由 git 自己判定，不用在这里列。
+* text=auto eol=lf
+
+# 这些必须保持二进制，不能被行尾转换碰到。
+*.exe   binary
+*.png   binary
+*.ico   binary
+*.jpg   binary
+*.gif   binary

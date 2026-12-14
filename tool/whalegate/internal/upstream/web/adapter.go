@@ -26,9 +26,9 @@ type Adapter struct {
 	// account does not name its own session_ref, because a single login is
 	// stored under the platform name.
 	Platform string
-	Doer    upstream.HTTPDoer
-	Recipe  Recipe
-	Vault   *session.Vault
+	Doer     upstream.HTTPDoer
+	Recipe   Recipe
+	Vault    *session.Vault
 	// Headers are the platform's static headers from config, merged over the
 	// recipe's own.
 	Headers map[string]string
@@ -41,11 +41,11 @@ func NewAdapter(platform, baseURL string, doer upstream.HTTPDoer, recipe Recipe,
 	return &Adapter{
 		Platform: platform,
 		BaseURL:  strings.TrimRight(baseURL, "/"),
-		Doer:    doer,
-		Recipe:  recipe,
-		Vault:   vault,
-		Headers: headers,
-		locks:   newConversationLocks(),
+		Doer:     doer,
+		Recipe:   recipe,
+		Vault:    vault,
+		Headers:  headers,
+		locks:    newConversationLocks(),
 	}
 }
 

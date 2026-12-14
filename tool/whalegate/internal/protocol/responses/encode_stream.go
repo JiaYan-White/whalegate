@@ -20,9 +20,9 @@ type StreamEncoder struct {
 	seq      int
 	started  bool
 	finished bool
-	items    []ir.Item          // accumulated for the terminal object
-	indexOf  map[string]int     // itemID -> output index
-	opened   map[string]bool    // itemID -> added emitted
+	items    []ir.Item       // accumulated for the terminal object
+	indexOf  map[string]int  // itemID -> output index
+	opened   map[string]bool // itemID -> added emitted
 }
 
 // Writer is the minimal sink an encoder needs.

@@ -110,16 +110,16 @@ var known = map[string]Recipe{
 		Body: `{"messages":[{"role":"user","content":{"type":"text","text":{{text}}}}],` +
 			`"bot_id":{{bot_id?}},"conversation_id":{{conversation?}}}`,
 		Response: ResponseMap{
-			TextPath:  "data.message.content",
-			DeltaPath: "data.delta",
+			TextPath:   "data.message.content",
+			DeltaPath:  "data.delta",
 			FinishPath: "data.finish_reason",
 			// The web client signals "logged out" and "quota" in-band with 200.
 			ErrorPath:  "error.message",
 			DoneMarker: "[DONE]",
 		},
-		LoginURL:      "https://www.doubao.com/chat/",
-		CookieDomains: []string{"doubao.com", "byteoversea.com"},
-		CheckURL:      "https://www.doubao.com/api/user/info",
+		LoginURL:        "https://www.doubao.com/chat/",
+		CookieDomains:   []string{"doubao.com", "byteoversea.com"},
+		CheckURL:        "https://www.doubao.com/api/user/info",
 		RequiredCookies: []string{"sessionid"},
 		Headers: map[string]string{
 			"Referer": "https://www.doubao.com/chat/",
@@ -134,15 +134,15 @@ var known = map[string]Recipe{
 		Stream:   true,
 		Body:     `{"query":{{text}},"session_id":{{conversation?}}}`,
 		Response: ResponseMap{
-			TextPath:  "data.answer",
-			DeltaPath: "data.delta",
+			TextPath:   "data.answer",
+			DeltaPath:  "data.delta",
 			FinishPath: "data.done",
 			ErrorPath:  "msg",
 			DoneMarker: "[DONE]",
 		},
-		LoginURL:      "https://workbuddy.qq.com/",
-		CookieDomains: []string{"qq.com"},
-		CheckURL:      "https://workbuddy.qq.com/api/user",
+		LoginURL:        "https://workbuddy.qq.com/",
+		CookieDomains:   []string{"qq.com"},
+		CheckURL:        "https://workbuddy.qq.com/api/user",
 		RequiredCookies: []string{"uin"},
 		Headers: map[string]string{
 			"Referer": "https://workbuddy.qq.com/",

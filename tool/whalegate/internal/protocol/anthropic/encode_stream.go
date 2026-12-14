@@ -177,7 +177,7 @@ func (e *StreamEncoder) finish(ev *ir.Event) error {
 		usage = Usage{InputTokens: ev.Usage.InputTokens, OutputTokens: ev.Usage.OutputTokens, CacheReadInputTokens: ev.Usage.CachedTokens}
 	}
 	if err := e.frame("message_delta", MessageDelta{
-		Type:  "message_delta",
+		Type: "message_delta",
 		Delta: struct {
 			StopReason   string `json:"stop_reason"`
 			StopSequence string `json:"stop_sequence,omitempty"`

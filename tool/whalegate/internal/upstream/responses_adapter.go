@@ -13,9 +13,9 @@ import (
 // ResponsesAdapter talks to an OpenAI Responses-compatible endpoint
 // (official OpenAI, or any relay that implements /v1/responses).
 type ResponsesAdapter struct {
-	BaseURL string
-	Doer    HTTPDoer
-	Headers map[string]string
+	BaseURL    string
+	Doer       HTTPDoer
+	Headers    map[string]string
 	Path       string // defaults to /v1/responses
 	ModelsPath string // defaults to /v1/models
 }

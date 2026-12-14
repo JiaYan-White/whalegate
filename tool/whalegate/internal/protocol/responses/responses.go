@@ -156,16 +156,16 @@ type Event struct {
 	Sequence int       `json:"sequence_number,omitempty"`
 	Response *Response `json:"response,omitempty"`
 
-	ItemID      string    `json:"item_id,omitempty"`
-	OutputIndex int       `json:"output_index,omitempty"`
-	ContentIndex int      `json:"content_index,omitempty"`
-	SummaryIndex int      `json:"summary_index,omitempty"`
-	Item        *Item     `json:"item,omitempty"`
-	Part        *Part     `json:"part,omitempty"`
-	Delta       string    `json:"delta,omitempty"`
-	Text        string    `json:"text,omitempty"`
-	Arguments   string    `json:"arguments,omitempty"`
-	Error       *APIError `json:"error,omitempty"`
+	ItemID       string    `json:"item_id,omitempty"`
+	OutputIndex  int       `json:"output_index,omitempty"`
+	ContentIndex int       `json:"content_index,omitempty"`
+	SummaryIndex int       `json:"summary_index,omitempty"`
+	Item         *Item     `json:"item,omitempty"`
+	Part         *Part     `json:"part,omitempty"`
+	Delta        string    `json:"delta,omitempty"`
+	Text         string    `json:"text,omitempty"`
+	Arguments    string    `json:"arguments,omitempty"`
+	Error        *APIError `json:"error,omitempty"`
 }
 
 // Event type names emitted by this gateway.

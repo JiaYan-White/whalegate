@@ -34,11 +34,11 @@ type StreamReader struct {
 	reasonSeen bool
 	toolSeen   map[int]bool
 
-	nItems    int
-	usage     *ir.Usage
-	finished  string
+	nItems     int
+	usage      *ir.Usage
+	finished   string
 	terminated bool
-	errMsg    string
+	errMsg     string
 }
 
 // NewStreamReader wraps a chat SSE body.

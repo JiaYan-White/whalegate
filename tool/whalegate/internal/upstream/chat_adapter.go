@@ -24,13 +24,13 @@ import (
 // A platform that needs an extra static header (Cloudflare's account routing,
 // for instance) declares it through Headers / base_url instead.
 type ChatAdapter struct {
-	BaseURL     string
-	Doer        HTTPDoer
-	Headers     map[string]string
-	Path        string // defaults to /v1/chat/completions
-	ModelsPath  string // defaults to /v1/models
-	AuthHeader  string // defaults to "Authorization"; "none" disables the key
-	AuthScheme  string // defaults to "Bearer "; "" sends the raw key
+	BaseURL    string
+	Doer       HTTPDoer
+	Headers    map[string]string
+	Path       string // defaults to /v1/chat/completions
+	ModelsPath string // defaults to /v1/models
+	AuthHeader string // defaults to "Authorization"; "none" disables the key
+	AuthScheme string // defaults to "Bearer "; "" sends the raw key
 }
 
 // Name identifies the adapter in logs.

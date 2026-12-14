@@ -201,10 +201,10 @@ func TestStreamBareTextFragments(t *testing.T) {
 func TestDecodeJSONResponse(t *testing.T) {
 	recipe := Recipe{
 		Response: ResponseMap{
-			TextPath:                             "data.answer",
-			UsagePath:                            "usage",
-			PromptTokensPath:                     "prompt",
-			CompletionTokensPath:                 "completion",
+			TextPath:             "data.answer",
+			UsagePath:            "usage",
+			PromptTokensPath:     "prompt",
+			CompletionTokensPath: "completion",
 		},
 	}
 	items, usage, finish, err := decodeJSONResponse(

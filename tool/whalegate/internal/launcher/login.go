@@ -222,8 +222,8 @@ func Do(ctx context.Context, vault *session.Vault, req LoginRequest) (*LoginResu
 func probeLogin(c *cdpClient, url string) bool {
 	expr := fmt.Sprintf(`(async()=>{try{const r=await fetch(%q,{credentials:"include",method:"GET"});return r.status>=200&&r.status<400;}catch(e){return false;}})()`, url)
 	raw, err := c.call("Runtime.evaluate", map[string]any{
-		"expression": expr,
-		"awaitPromise": true,
+		"expression":    expr,
+		"awaitPromise":  true,
 		"returnByValue": true,
 	}, 10*time.Second)
 	if err != nil {
@@ -244,7 +244,7 @@ func probeLogin(c *cdpClient, url string) bool {
 // client the login was made with.
 func userAgentOf(c *cdpClient) string {
 	raw, err := c.call("Runtime.evaluate", map[string]any{
-		"expression": "navigator.userAgent",
+		"expression":    "navigator.userAgent",
 		"returnByValue": true,
 	}, 10*time.Second)
 	if err != nil {
