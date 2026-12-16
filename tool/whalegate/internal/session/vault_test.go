@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,9 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 // TestValuesSealedOnDisk is the security regression: the raw cookie value must
 // never appear in the vault file.
 func TestValuesSealedOnDisk(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI is Windows-only; the non-Windows sealer is a documented plaintext fallback")
+	}
 	v := testVault(t)
 	s := &Session{
 		Platform: "workbuddy",

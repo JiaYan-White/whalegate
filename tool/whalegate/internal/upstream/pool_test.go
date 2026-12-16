@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"testing"
+	"time"
 
 	"whalegate/internal/config"
 )
@@ -72,7 +73,7 @@ func TestAcquireSkipsCoolingAccounts(t *testing.T) {
 		config.Account{Label: "a", Weight: 1},
 		config.Account{Label: "b", Weight: 1},
 	)
-	p.Cool("a", 1000)
+	p.Cool("a", time.Minute)
 	for i := 0; i < 4; i++ {
 		if accts := p.Acquire(); len(accts) != 1 || accts[0].Label != "b" {
 			t.Fatalf("acquire during cooldown = %+v", accts)

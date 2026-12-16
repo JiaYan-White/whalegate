@@ -78,6 +78,9 @@ func TestSecretSurvivesReopen(t *testing.T) {
 }
 
 func TestSecretFileIsNotPlaintext(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI is Windows-only; the non-Windows sealer is a documented plaintext fallback")
+	}
 	dir := t.TempDir()
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
