@@ -17,7 +17,7 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("chat: decode request: %w", err)
 	}
-	out := &ir.Request{Model: req.Model, Tools: decodeTools(req.Tools)}
+	out := &ir.Request{Model: req.Model, SourceProtocol: ir.ProtocolChat, Tools: decodeTools(req.Tools)}
 
 	for _, m := range req.Messages {
 		switch m.Role {
@@ -57,8 +57,9 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 
 	out.Temperature = req.Temperature
 	out.TopP = req.TopP
-	out.ToolChoice = req.ToolChoice
+	out.ToolChoice = decodeToolChoice(req.ToolChoice)
 	out.ParallelToolCalls = req.ParallelToolCalls
+	out.StopSequences = decodeStop(req.Stop)
 	if req.MaxCompletionTok != nil {
 		out.MaxOutputTokens = req.MaxCompletionTok
 	} else if req.MaxTokens != nil {
@@ -66,6 +67,91 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 	}
 	out.Stream = req.Stream
 	return out, nil
+}
+
+// decodeStop accepts chat's two legal "stop" shapes: a string or an array.
+func decodeStop(raw json.RawMessage) []string {
+	t := trimSpace(raw)
+	if len(t) == 0 || string(t) == "null" {
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(t, &one); err == nil {
+		if one == "" {
+			return nil
+		}
+		return []string{one}
+	}
+	var many []string
+	if err := json.Unmarshal(t, &many); err != nil {
+		return nil
+	}
+	out := many[:0]
+	for _, s := range many {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// decodeToolChoice maps chat's tool_choice onto the canonical IR. The named form
+// nests the name under "function", unlike Anthropic and Responses.
+func decodeToolChoice(raw json.RawMessage) *ir.ToolChoice {
+	t := trimSpace(raw)
+	if len(t) == 0 || string(t) == "null" {
+		return nil
+	}
+	if t[0] == '"' {
+		var mode string
+		if err := json.Unmarshal(t, &mode); err != nil {
+			return nil
+		}
+		switch ir.ToolChoiceMode(mode) {
+		case ir.ToolChoiceAuto, ir.ToolChoiceRequired, ir.ToolChoiceNone:
+			return &ir.ToolChoice{Mode: ir.ToolChoiceMode(mode)}
+		}
+		return nil
+	}
+	var obj struct {
+		Type     string `json:"type"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(t, &obj); err != nil {
+		return nil
+	}
+	if obj.Type == "function" && obj.Function.Name != "" {
+		return &ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: obj.Function.Name}
+	}
+	return nil
+}
+
+// EncodeToolChoice renders the canonical choice in chat's shape.
+func EncodeToolChoice(tc *ir.ToolChoice) json.RawMessage {
+	if tc == nil {
+		return nil
+	}
+	switch tc.Mode {
+	case ir.ToolChoiceAuto, ir.ToolChoiceRequired, ir.ToolChoiceNone:
+		b, _ := json.Marshal(string(tc.Mode))
+		return b
+	case ir.ToolChoiceFunction:
+		if tc.Name == "" {
+			return nil
+		}
+		b, _ := json.Marshal(struct {
+			Type     string `json:"type"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}{Type: "function", Function: struct {
+			Name string `json:"name"`
+		}{tc.Name}})
+		return b
+	}
+	return nil
 }
 
 // appendInstruction joins system text with the responder's existing prefix.
@@ -189,10 +275,17 @@ func EncodeRequest(r *ir.Request) ([]byte, error) {
 	messages := foldMessages(r)
 	req.Messages = messages
 	req.Tools = encodeTools(r.Tools)
-	req.ToolChoice = r.ToolChoice
+	req.ToolChoice = EncodeToolChoice(r.ToolChoice)
 	req.ParallelToolCalls = r.ParallelToolCalls
 	req.Temperature = r.Temperature
 	req.TopP = r.TopP
+	switch len(r.StopSequences) {
+	case 0:
+	case 1:
+		req.Stop, _ = json.Marshal(r.StopSequences[0])
+	default:
+		req.Stop, _ = json.Marshal(r.StopSequences)
+	}
 	if r.MaxOutputTokens != nil {
 		v := *r.MaxOutputTokens
 		req.MaxTokens = &v
@@ -232,7 +325,7 @@ func mergeClientExtras(encoded []byte, r *ir.Request) ([]byte, error) {
 	for k, v := range src {
 		switch k {
 		case "model", "messages", "tools", "tool_choice", "parallel_tool_calls",
-			"temperature", "top_p", "max_tokens", "max_completion_tokens",
+			"temperature", "top_p", "top_k", "stop", "max_tokens", "max_completion_tokens",
 			"stream", "stream_options":
 			continue
 		}

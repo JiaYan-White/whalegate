@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -200,9 +201,12 @@ func listTargets(port int, timeout time.Duration) ([]cdpTarget, error) {
 }
 
 // waitForTarget polls until a page target matching want appears.
-func waitForTarget(port int, want func(cdpTarget) bool, deadline time.Time) (cdpTarget, error) {
+func waitForTarget(ctx context.Context, port int, want func(cdpTarget) bool, deadline time.Time) (cdpTarget, error) {
 	var lastErr error
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return cdpTarget{}, err
+		}
 		targets, err := listTargets(port, 2*time.Second)
 		if err != nil {
 			lastErr = err
@@ -213,7 +217,11 @@ func waitForTarget(port int, want func(cdpTarget) bool, deadline time.Time) (cdp
 				}
 			}
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return cdpTarget{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	if lastErr != nil {
 		return cdpTarget{}, fmt.Errorf("launcher: no matching page target: %w", lastErr)

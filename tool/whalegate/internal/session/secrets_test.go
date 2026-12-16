@@ -191,3 +191,19 @@ func TestSecretPlatformNameIsSanitized(t *testing.T) {
 		t.Fatal("secret written outside the secrets directory")
 	}
 }
+
+// SaveSecret writes through a temp file and renames, so a crash cannot truncate
+// every key for a platform. The temp file must not survive the call.
+func TestSecretWriteLeavesNoTempFile(t *testing.T) {
+	v := openTestVault(t)
+	if err := v.SaveSecret("openrouter", "main", "sk-or-v1-abc"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(v.dir, "secrets", "*.tmp"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("temp files left behind: %v", matches)
+	}
+}

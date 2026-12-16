@@ -40,7 +40,10 @@ type Recipe struct {
 	Stream bool `yaml:"stream"`
 
 	// Body is the request template. Values of the form {{model}}, {{text}},
-	// {{system}}, {{messages}} and {{conversation_id}} are substituted.
+	// {{system}}, {{conversation}} and {{bot_id}} are substituted as whole JSON
+	// values (no surrounding quotes). A trailing '?' marks a placeholder optional
+	// (rendered as null), e.g. {{conversation?}}; see renderBody for the exact
+	// supported set, which is authoritative.
 	//
 	// Templates rather than Go structs because platforms disagree on
 	// everything: one wants {"content":[{"type":"text","text":".."}]}, another
@@ -75,6 +78,13 @@ type Recipe struct {
 	// half-mapped platform can still be configured for its LOGIN (cookies are
 	// captured and ready) without pretending its chat path works.
 	Unimplemented string `yaml:"unimplemented,omitempty"`
+
+	// Dedicated, when non-empty, names a native adapter that implements this
+	// platform's chat protocol. The recipe then supplies only the login metadata
+	// (URL, cookie domains, headers) and is never executed by the recipe engine;
+	// a platform whose protocol is not a single JSON POST (WorkBuddy's ACP over
+	// SSE) can still appear here so login capture and console status work.
+	Dedicated string `yaml:"dedicated,omitempty"`
 }
 
 // ResponseMap locates the pieces of a platform's reply.
@@ -147,37 +157,33 @@ var known = map[string]Recipe{
 	},
 
 	"workbuddy": {
-		// NOT IMPLEMENTED. Verified against the live site on 2026-12-15; the
-		// previous entry here was fiction in every field, so it was replaced with
-		// what the site actually does and left explicitly unusable.
+		// WorkBuddy is implemented by internal/upstream/workbuddy: OAuth device
+		// authorization plus direct Chat Completions by default, with the older
+		// cookie + ACP over SSE flow as fallback. The recipe exists for the
+		// console's browser fallback: the cookies it stores are exactly what the
+		// ACP adapter replays on the console API. ChatPath/Body are deliberately
+		// empty; the Dedicated marker tells the recipe validator that this is
+		// intentional.
 		//
-		// What is verified:
-		//   - workbuddy.qq.com does not serve this product. It 302-redirects to
-		//     www.workbuddy.cn (a marketing page); the app itself is at
-		//     https://www.workbuddy.cn/app, assets on static.workbuddy.cn.
-		//   - Cookies that matter live on workbuddy.cn, not qq.com. There is no
-		//     "uin" cookie to require; the old RequiredCookies entry would have
-		//     rejected every real login.
-		//   - The app does NOT post a prompt to a chat endpoint. It is an ACP
-		//     (Agent Client Protocol) client: it mints a credential with
-		//     POST /im/api/buddy/session/acp-credential, then opens an SSE stream
-		//     at the returned endpoint + "/acp" carrying `Acp-Connection-Id`,
-		//     `Authorization: Bearer <token>` and `Last-Event-ID`, bootstrapping
-		//     the turn with a POST to "/acp/bootstrap". History is read from
-		//     <endpoint>/api/session/messages.
+		// The values here are the GLOBAL defaults (www.workbuddy.ai). The console
+		// overrides LoginURL/CookieDomains with the dedicated adapter's resolved
+		// realm, so a CN deployment (X-Whalegate-Realm: cn) still captures
+		// workbuddy.cn cookies.
 		//
-		// A single JSON POST plus one text path cannot express that, so this
-		// recipe is deliberately left without a ChatPath and marked
-		// Unimplemented: configuring the platform captures the login (useful, and
-		// the cookies are exactly what an ACP adapter will need) but any chat
-		// attempt reports why instead of emitting a bare 404.
-		Unimplemented: "workbuddy 走的是 ACP 协议（SSE + Acp-Connection-Id + bearer 令牌），" +
-			"不是单次 JSON POST，网页会话 recipe 表达不了；需要专门的 ACP 适配器，登录已可用",
-		LoginURL:      "https://www.workbuddy.cn/app",
-		CookieDomains: []string{"workbuddy.cn"},
+		// Verified against the live sites on 2026-12-16:
+		//   - The global app is https://www.workbuddy.ai/app; the mainland build
+		//     is a separate deployment (www.workbuddy.cn / copilot.tencent.com).
+		//   - OAuth starts at POST {base}/v2/plugin/auth/state and redirects to
+		//     {base}/login?platform=CLI&state=...
+		//   - A turn creates a conversation (POST /console/as/conversations/),
+		//     receives an ACP endpoint + bearer token, and POSTs a JSON-RPC batch
+		//     to <endpoint>/bootstrap; updates arrive as SSE.
+		Dedicated:     "workbuddy",
+		LoginURL:      "https://www.workbuddy.ai/app",
+		CookieDomains: []string{"workbuddy.ai"},
 		Headers: map[string]string{
-			"Referer": "https://www.workbuddy.cn/app",
-			"Origin":  "https://www.workbuddy.cn",
+			"Referer": "https://www.workbuddy.ai/app",
+			"Origin":  "https://www.workbuddy.ai",
 		},
 	},
 }

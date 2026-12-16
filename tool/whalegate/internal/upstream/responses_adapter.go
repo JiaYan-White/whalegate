@@ -64,14 +64,14 @@ func (a *ResponsesAdapter) Stream(ctx context.Context, req *ir.Request, cred Cre
 		_ = os.WriteFile(p, body, 0o644)
 	}
 	headers := a.headers(cred)
-	status, reader, err := doStream(ctx, a.Doer, "POST", joinURL(a.BaseURL, a.path()), headers, body)
+	status, header, reader, err := doStream(ctx, a.Doer, "POST", joinURL(a.BaseURL, a.path()), headers, body)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		data, _ := io.ReadAll(reader)
+		data := ReadErrorBody(reader)
 		reader.Close()
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	defer reader.Close()
 
@@ -111,12 +111,12 @@ func (a *ResponsesAdapter) Complete(ctx context.Context, req *ir.Request, cred C
 		return nil, err
 	}
 	headers := a.headers(cred)
-	status, data, err := doJSON(ctx, a.Doer, "POST", joinURL(a.BaseURL, a.path()), headers, body)
+	status, header, data, err := doJSON(ctx, a.Doer, "POST", joinURL(a.BaseURL, a.path()), headers, body)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	items, usage, finish, err := responses.DecodeResponse(data)
 	if err != nil {
@@ -129,12 +129,12 @@ func (a *ResponsesAdapter) Complete(ctx context.Context, req *ir.Request, cred C
 func (a *ResponsesAdapter) Models(ctx context.Context, cred Credential) ([]string, error) {
 	h := a.headers(cred)
 	delete(h, "Accept")
-	status, data, err := doJSON(ctx, a.Doer, "GET", joinURL(a.BaseURL, a.modelsPath()), h, nil)
+	status, header, data, err := doJSON(ctx, a.Doer, "GET", joinURL(a.BaseURL, a.modelsPath()), h, nil)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	var out struct {
 		Data []struct {

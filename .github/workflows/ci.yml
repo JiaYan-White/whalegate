@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: tool/whalegate
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tool/whalegate/go.mod
+          cache-dependency-path: tool/whalegate/go.sum
+
+      - name: gofmt
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test ./...
+
+      - name: test (race)
+        if: runner.os == 'Linux'
+        run: go test -race ./...
+
+      - name: build
+        run: go build ./...
+
+      # The Windows job also proves the non-Windows files have no leaked
+      # syscall / cgo dependencies. The Linux job covers the reverse direction.
+      - name: cross-build (linux/amd64)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build ./...

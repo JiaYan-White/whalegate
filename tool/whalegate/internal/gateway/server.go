@@ -23,8 +23,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"whalegate/internal/config"
@@ -43,6 +45,7 @@ type Server struct {
 	log     *slog.Logger
 	doer    upstream.HTTPDoer
 	sem     chan struct{}
+	reqSem  chan struct{}
 	routes  []*platformRoute
 	byName  map[string]*platformRoute
 	servers []*http.Server
@@ -76,6 +79,12 @@ type Server struct {
 	// console flips it while requests are being served, so the flag cannot be
 	// read straight off the config struct any more.
 	keyMu sync.RWMutex
+	// auto is the optional aggregated /auto/v1 route; nil when disabled.
+	auto *autoRoute
+	// stats persists per-day usage counters for the console's usage panel.
+	stats *usageStore
+	// models caches explicit upstream model discovery per platform.
+	models *modelCache
 }
 
 // platformRoute is one platform's adapter + pool + key set.
@@ -84,6 +93,24 @@ type platformRoute struct {
 	adapter upstream.Adapter
 	pool    *upstream.Pool
 	keys    [][]byte
+
+	// Per-platform limits (nil/zero when unset). Acquired per request and
+	// released when the turn finishes.
+	streamSem chan struct{}
+	reqSem    chan struct{}
+	limiter   *rateLimiter
+	// firstByteTimeout bounds a streaming attempt until its first upstream
+	// event; defaults to defaultFirstByteTimeout.
+	firstByteTimeout time.Duration
+	activeStreams    atomic.Int64
+	activeRequests   atomic.Int64
+
+	// Health snapshot used by auto routing and the console.
+	healthMu    sync.Mutex
+	failStreak  int
+	coolUntil   time.Time
+	lastError   string
+	lastErrorAt time.Time
 }
 
 // New builds a server from config. It constructs one adapter per platform.
@@ -110,14 +137,26 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 	if err != nil {
 		return nil, fmt.Errorf("gateway: build http client: %w", err)
 	}
+	// Config normalization supplies both caps, but New is also called with
+	// hand-built configs in tests; a non-positive make() size would panic.
+	maxStreams := cfg.Limits.MaxConcurrentStreams
+	if maxStreams <= 0 {
+		maxStreams = 64
+	}
+	maxRequests := cfg.Limits.MaxConcurrentRequests
+	if maxRequests <= 0 {
+		maxRequests = 128
+	}
 	s := &Server{
 		cfg:     cfg,
 		log:     log,
 		doer:    doer,
-		sem:     make(chan struct{}, cfg.Limits.MaxConcurrentStreams),
+		sem:     make(chan struct{}, maxStreams),
+		reqSem:  make(chan struct{}, maxRequests),
 		byName:  map[string]*platformRoute{},
 		logbuf:  buf,
 		reqlog:  newRequestLog(500),
+		models:  newModelCache(),
 		version: version,
 	}
 	s.console = newConsole(s)
@@ -131,6 +170,10 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		// platforms whose keys come from config.yaml.
 		log.Warn("token store unavailable", "err", err)
 	}
+	if err := s.openUsageStore(); err != nil {
+		// Usage history is a convenience, never a reason to refuse serving.
+		log.Warn("usage store unavailable", "err", err)
+	}
 	for i := range cfg.Platforms {
 		p := &cfg.Platforms[i]
 		route, err := s.buildRoute(p)
@@ -140,6 +183,7 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		s.routes = append(s.routes, route)
 		s.byName[p.Name] = route
 	}
+	s.auto = s.buildAuto()
 	return s, nil
 }
 
@@ -173,6 +217,12 @@ func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
 			Path: p.Path, ModelsPath: p.ModelsPath,
 			AuthHeader: authHeader, AuthScheme: authScheme,
 		}
+	case "workbuddy":
+		wa, err := s.buildWorkBuddyAdapter(p, doer)
+		if err != nil {
+			return nil, err
+		}
+		adapter = wa
 	default:
 		// Anything left is a web-session platform, driven by a recipe.
 		wa, err := s.buildWebAdapter(p, doer)
@@ -194,6 +244,7 @@ func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
 		pool:    upstream.NewPool(*p),
 		keys:    keys,
 	}
+	initRouteLimits(route)
 	s.applyKeyState(route)
 	return route, nil
 }
@@ -280,6 +331,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/console", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/console/", http.StatusFound)
 	})
+	// The aggregated route has its own key space and is mounted before the
+	// catch-all, like the console API.
+	mux.HandleFunc("/auto/", s.handleAutoRoot)
 	mux.HandleFunc("/", s.handlePlatformRoot)
 	return withCORS(s.cfg.Auth.CORSOrigins, mux)
 }
@@ -344,17 +398,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 	r = r.WithContext(withReqRec(r.Context(), rr))
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr}
 	w = sw
-	defer func() {
-		out := rr.snapshot()
-		out.Time = start
-		out.DurationMS = time.Since(start).Milliseconds()
-		out.Status = sw.status
-		if out.Status == 0 {
-			// Nothing committed a status; net/http answers 200 itself.
-			out.Status = http.StatusOK
-		}
-		s.reqlog.Add(out)
-	}()
+	defer s.finishDispatch(rr, sw, start)
 	if disabled, reason := s.routeState(route); disabled {
 		writeError(w, http.StatusServiceUnavailable, "platform_unconfigured", reason)
 		return
@@ -375,6 +419,26 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 		s.handleChatCompletions(w, r, route)
 	default:
 		writeError(w, http.StatusNotFound, "unknown_path", "not found")
+	}
+}
+
+// finishDispatch finalises one proxied request: it snapshots the record, adds
+// timing and status, appends it to the console's request log and updates the
+// persistent usage counters.
+func (s *Server) finishDispatch(rr *reqRec, sw *statusWriter, start time.Time) {
+	out := rr.snapshot()
+	out.Time = start
+	out.DurationMS = time.Since(start).Milliseconds()
+	out.Status = sw.status
+	if out.Status == 0 {
+		// Nothing committed a status; net/http answers 200 itself.
+		out.Status = http.StatusOK
+	}
+	if s.reqlog != nil {
+		s.reqlog.Add(out)
+	}
+	if s.stats != nil {
+		s.stats.Record(out)
 	}
 }
 
@@ -445,8 +509,23 @@ func (s *Server) acquireStreamSlot(ctx context.Context) bool {
 
 func (s *Server) releaseStreamSlot() { <-s.sem }
 
+// acquireRequestSlot enforces the non-streaming concurrency cap.
+func (s *Server) acquireRequestSlot(ctx context.Context) bool {
+	select {
+	case s.reqSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) releaseRequestSlot() { <-s.reqSem }
+
 // shutdown gracefully stops every listener this server owns.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.stats != nil {
+		s.stats.Close()
+	}
 	var mu sync.Mutex
 	var firstErr error
 	for _, srv := range s.servers {
@@ -505,13 +584,16 @@ func (s *Server) Start() error {
 		}
 		srv := &http.Server{Handler: s.DedicatedHandler(route), ReadHeaderTimeout: 15 * time.Second}
 		s.servers = append(s.servers, srv)
-		go func(name string, srv *http.Server) {
-			s.log.Info("listening (dedicated)", "platform", name, "addr", srv.Addr)
+		go func(name string, srv *http.Server, ln net.Listener) {
+			// srv.Addr is never set here, so log the bound listener's address:
+			// an empty addr in the startup line is useless for "which port?".
+			s.log.Info("listening (dedicated)", "platform", name, "addr", ln.Addr().String())
 			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				errCh <- fmt.Errorf("gateway: platform %s: %w", name, err)
 			}
-		}(route.cfg.Name, srv)
+		}(route.cfg.Name, srv, ln)
 	}
+	s.discoverModelsAtStartup()
 	return nil
 }
 
@@ -536,13 +618,9 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func withCORS(origins []string, next http.Handler) http.Handler {
-	allow := map[string]bool{}
-	for _, o := range origins {
-		allow[o] = true
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && allow[origin] {
+		if origin != "" && originAllowed(origin, origins) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-api-key")
@@ -554,6 +632,41 @@ func withCORS(origins []string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originAllowed reports whether a browser Origin may read a proxied response.
+//
+// An entry matches iff it is the exact origin or a portless origin of the same
+// scheme and host. The portless form is what makes the defaults usable: a local
+// web UI is served from a random port, so "http://127.0.0.1" must mean "any page
+// on this machine" — otherwise the default config allows nothing but the
+// gateway's own console and every local front end is blocked with an opaque
+// CORS error. Wildcard "*" allows any origin.
+func originAllowed(origin string, allow []string) bool {
+	o, err := url.Parse(origin)
+	if err != nil || o.Scheme == "" || o.Host == "" {
+		return false
+	}
+	for _, a := range allow {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if a == "*" {
+			return true
+		}
+		if a == origin {
+			return true
+		}
+		u, err := url.Parse(a)
+		if err != nil || u.Scheme == "" || u.Host == "" || u.Port() != "" {
+			continue
+		}
+		if strings.EqualFold(u.Scheme, o.Scheme) && strings.EqualFold(u.Hostname(), o.Hostname()) {
+			return true
+		}
+	}
+	return false
 }
 
 var _ = anthropic.Request{}

@@ -14,9 +14,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
@@ -41,19 +41,19 @@ func main() {
 	)
 	flag.Parse()
 
-	if *showVer {
-		fmt.Println("whalegate", version)
-		return
-	}
-
 	// A bare double-click passes no arguments: that is the desktop launch. Any
 	// configuration flag means the user is driving from a terminal and expects
 	// output there, not a window.
 	gui := !*headless && !*openURL && flag.NFlag() == 0
 	if !gui {
 		// The release build is a GUI-subsystem executable, so stdio is detached
-		// until it is reconnected; do it before the logger captures the handle.
+		// until it is reconnected; do it before the logger or -version writes.
 		attachConsole()
+	}
+
+	if *showVer {
+		fmt.Println("whalegate", version)
+		return
 	}
 
 	log := newLogger(*logLevel)
@@ -111,8 +111,8 @@ func main() {
 	windowErr := desktop.Run(desktop.Options{
 		Title:  "鲸门 Whalegate",
 		URL:    srv.ConsoleURL(),
-		Width:  980,
-		Height: 680,
+		Width:  1180,
+		Height: 760,
 		OnClose: func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -146,23 +146,14 @@ func fail(gui bool, log *slog.Logger, msg string, err error) {
 	page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><title>鲸门 Whalegate</title>
 <body style="font:14px/1.7 system-ui;background:#0b1220;color:#e6eefc;padding:40px">
 <h2 style="color:#ff6b7a">启动失败 / start failed</h2>
-<p>%s</p><pre style="white-space:pre-wrap;color:#8aa2c4">%v</pre>
+<p>%s</p><pre style="white-space:pre-wrap;color:#8aa2c4">%s</pre>
 <p style="color:#8aa2c4">检查 config.yaml 里的环境变量是否已设置，然后重新启动。</p>
-</body>`, msg, err)
+</body>`, html.EscapeString(msg), html.EscapeString(err.Error()))
 	path := filepath.Join(os.TempDir(), "whalegate-error.html")
 	if writeErr := os.WriteFile(path, []byte(page), 0o600); writeErr == nil {
-		openInBrowser("file:///"+filepath.ToSlash(path), log)
+		openInBrowser(fileURL(path), log)
 	}
 	os.Exit(1)
-}
-
-// openInBrowser starts the platform's default handler for url.
-func openInBrowser(url string, log *slog.Logger) {
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Start(); err != nil {
-		log.Warn("could not open a browser", "url", url, "err", err)
-	}
 }
 
 func newLogger(level string) *slog.Logger {

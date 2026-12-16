@@ -22,11 +22,30 @@ auth:
     - http://localhost
 
 limits:
+  # Streaming and non-streaming turns are capped separately: a slow stream should
+  # never starve short requests. Omit either field to use 64 / 128.
   max_concurrent_streams: 64
+  max_concurrent_requests: 128
   max_body_bytes: 33554432   # 32 MiB
+
+# Optional aggregated route: base_url = http://127.0.0.1:8787/auto/v1
+# A request names a model; auto picks the platforms that advertise it, prefers
+# healthy ones and fails over across platforms before the first streamed event.
+# It has its OWN local keys — a platform key never opens /auto/v1 by accident.
+# With model "auto" (or empty) it picks the first model of the first ready
+# platform. Console-issued global tokens and tokens scoped to "auto" also work.
+auto:
+  enabled: false
+  keys:
+    - sk-local-auto-please-change
+  # Candidate order (names in platforms). Omit to use config order.
+  # platforms: [openai, claude, pollinations]
+  # failover (default: priority order) or round_robin (rotate among healthy ones)
+  strategy: failover
 
 platforms:
   # ---- A 类：官方 / 兼容 Responses 接口，带真实 key --------------------------
+  # base_url 结尾写不写 /v1 都可以，适配器不会把它拼成 /v1/v1。
   - name: openai
     type: openai_responses
     base_url: https://api.openai.com
@@ -36,6 +55,8 @@ platforms:
     keys:
       - sk-local-openai-please-change
     # 上游账号池：可以放多个付费 key，失败自动切换。
+    # weight（0–100，默认 1）只影响 round_robin 的起点占比：weight 3 与 1 的
+    # 两个账号，约每 4 次请求由前者先发 3 次。failover 策略忽略 weight。
     accounts:
       - label: main
         api_key: ${OPENAI_API_KEY}
@@ -43,6 +64,11 @@ platforms:
       # - label: backup
       #   api_key: ${OPENAI_API_KEY_BACKUP}
     strategy: round_robin
+    # Optional per-platform guards (zero/omitted = disabled):
+    # max_concurrent_streams: 2     # simultaneous SSE turns on this platform
+    # max_concurrent_requests: 8    # simultaneous non-streaming turns
+    # rpm: 40                       # requests per minute (token bucket)
+    # first_byte_timeout: 60s       # give up a stream that sends no first event
     models:
       - gpt-5.6-sol
       - gpt-5.1-codex
@@ -68,8 +94,8 @@ platforms:
   # 的 recipe 名，不用填 base_url，也不用填 api_key —— 走控制台「登录」按钮抓
   # 真实浏览器的 cookie。加一套网页平台 = 加一个 recipe，不需要改 config。
   #
-  # 但两套 recipe 都还没在活站上验证过，所以默认注释掉。cookie 的寿命以天计，
-  # 过期要重新登录；验证通了再取消注释。
+  # cookie 的寿命以天计，过期要重新登录。doubao 的 recipe 尚未在活站验证，
+  # 默认注释掉；workbuddy 已由专用适配器实现（OAuth 直连 + ACP 兜底），见下方。
   #
   # - name: doubao
   #   type: doubao_web
@@ -80,19 +106,40 @@ platforms:
   #   models:
   #     - doubao-seed-1.6
   #
-  # workbuddy 只做到登录：产品在 www.workbuddy.cn/app，对话是 ACP over SSE
-  # （先换 acp-credential 再开流），现有 recipe 的单次 POST 表达不了，因此它的
-  # recipe 标了 unimplemented，请求会直接报「尚未实现」。留着是因为登录那一半
-  # 是好的，抓到的 cookie 正是将来 ACP 适配器要用的东西。
+  # workbuddy：产品在 https://www.workbuddy.ai/。默认走国际站的官方 OAuth 设备
+  # 授权 + /v2/chat/completions 直连：控制台点「登录」会打开默认浏览器，授权
+  # 完成后 access/refresh token 自动加密存入本机 vault，并自动刷新。旧版的浏览器
+  # cookie + ACP over SSE 仍保留为兜底；账号只有 cookie 时会自动使用它。
+  #
+  # 大陆账号（www.workbuddy.cn / copilot.tencent.com）把 Realm 改成 cn。
+  #
+  # 内部配置头（X-Whalegate-* 不会发给上游）：
+  #   X-Whalegate-Login:      oauth(默认) | browser
+  #   X-Whalegate-Chat:       direct(默认) | acp
+  #   X-Whalegate-Realm:      global(默认) | cn
+  #   X-Whalegate-Chat-Base:  可选，覆盖 OAuth/对话源站
+  #   X-Whalegate-Model:      可选，固定默认模型；留空用上游的 auto
+  #   X-Whalegate-Project-Id: 团队空间归档用的项目 id（仅 ACP 兜底使用）
+  #
+  # models 留空：控制台会从账号的
+  # /console/enterprises/{enterpriseId|personal}/models 动态读取真实模型清单，
+  # 登录成功后自动刷新，也可以点「刷新模型」。不要在这里写死某个模型名，
+  # 模型目录会随账号和站点变化。
   #
   # - name: workbuddy
   #   type: workbuddy
+  #   base_url: https://www.workbuddy.ai
   #   profile: chrome_133
   #   timeout: 600s
   #   keys:
-  #     - sk-local-workbuddy
-  #   models:
-  #     - workbuddy-default
+  #     - sk-local-workbuddy-please-change
+  #   headers:
+  #     X-Whalegate-Login: oauth
+  #     X-Whalegate-Chat: direct
+  #     X-Whalegate-Realm: global
+  #     X-Whalegate-Chat-Base: ""
+  #     X-Whalegate-Project-Id: ""
+  #     X-Whalegate-Model: ""
 
   # ---- C 类：免 key 匿名上游（不用注册，直接就能跑）---------------------------
   # pollinations：连账号都不要，最适合当第一条验证通路。

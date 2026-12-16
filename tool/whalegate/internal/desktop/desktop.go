@@ -9,8 +9,10 @@ package desktop
 
 // Options describes the window to open.
 type Options struct {
-	Title  string
-	URL    string
+	Title string
+	URL   string
+	// Width and Height are device-independent pixels. The Windows backend
+	// scales them for the monitor DPI and clamps the window to the work area.
 	Width  uint
 	Height uint
 	// OnClose runs once, on the GUI thread, after the window is gone and before

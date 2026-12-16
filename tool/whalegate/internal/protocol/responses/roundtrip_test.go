@@ -3,6 +3,8 @@ package responses
 import (
 	"encoding/json"
 	"testing"
+
+	"whalegate/internal/ir"
 )
 
 // Codex sends tool declarations as an "additional_tools" pseudo-item nested in
@@ -98,5 +100,93 @@ func TestUnknownItemTypeRoundTripsVerbatim(t *testing.T) {
 	}
 	if _, ok := got.Input[0]["action"]; !ok {
 		t.Fatalf("unknown item payload dropped: %#v", got.Input[0])
+	}
+}
+
+// A chat client's body must never be merged as extras: messages, max_tokens and
+// stream_options are invalid on a Responses endpoint and would fail the request.
+func TestEncodeSkipsForeignRawBody(t *testing.T) {
+	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],` +
+		`"max_tokens":5,"stream_options":{"include_usage":true}}`)
+	req := &ir.Request{Model: "m", SourceProtocol: ir.ProtocolChat, RawBody: raw}
+	out, err := EncodeRequest(req)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("reparse: %v", err)
+	}
+	for _, foreign := range []string{"messages", "max_tokens", "stream_options"} {
+		if _, ok := got[foreign]; ok {
+			t.Fatalf("chat field %q merged into Responses body: %s", foreign, out)
+		}
+	}
+}
+
+// A canonical function choice must be emitted in the Responses flat shape, which
+// is what a Chat or Anthropic client's named choice becomes after decoding.
+func TestEncodeToolChoiceUsesResponsesShape(t *testing.T) {
+	body, err := EncodeRequest(&ir.Request{
+		Model:      "m",
+		ToolChoice: &ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: "lookup"},
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if string(got["tool_choice"]) != `{"name":"lookup","type":"function"}` {
+		t.Errorf("tool_choice = %s", got["tool_choice"])
+	}
+}
+
+func TestDecodeToolChoiceModes(t *testing.T) {
+	cases := map[string]ir.ToolChoiceMode{
+		`"auto"`:     ir.ToolChoiceAuto,
+		`"required"`: ir.ToolChoiceRequired,
+		`"none"`:     ir.ToolChoiceNone,
+	}
+	for raw, want := range cases {
+		req, err := DecodeRequest([]byte(`{"model":"m","input":"hi","tool_choice":` + raw + `}`))
+		if err != nil {
+			t.Fatalf("%s: decode: %v", raw, err)
+		}
+		if req.ToolChoice == nil || req.ToolChoice.Mode != want {
+			t.Errorf("%s: tool_choice = %+v", raw, req.ToolChoice)
+		}
+	}
+	req, err := DecodeRequest([]byte(`{"model":"m","input":"hi","tool_choice":{"type":"function","name":"x"}}`))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req.ToolChoice == nil || req.ToolChoice.Mode != ir.ToolChoiceFunction || req.ToolChoice.Name != "x" {
+		t.Errorf("named tool_choice = %+v", req.ToolChoice)
+	}
+}
+
+// Responses-only extras (fields the IR does not model) must still round-trip.
+func TestEncodeKeepsResponsesExtras(t *testing.T) {
+	raw := []byte(`{"model":"m","input":"hi","prompt_cache_key":"cache-1"}`)
+	req, err := DecodeRequest(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req.SourceProtocol != ir.ProtocolResponses {
+		t.Fatalf("SourceProtocol = %q, want responses", req.SourceProtocol)
+	}
+	req.RawBody = raw
+	out, err := EncodeRequest(req)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("reparse: %v", err)
+	}
+	if got["prompt_cache_key"] != "cache-1" {
+		t.Fatalf("prompt_cache_key lost: %#v", got)
 	}
 }

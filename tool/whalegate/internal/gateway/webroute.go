@@ -11,6 +11,7 @@ import (
 	"whalegate/internal/session"
 	"whalegate/internal/upstream"
 	"whalegate/internal/upstream/web"
+	"whalegate/internal/upstream/workbuddy"
 )
 
 // Version is set at build time (-ldflags "-X whalegate/internal/gateway.Version=...").
@@ -28,6 +29,11 @@ func (s *Server) buildWebAdapter(p *config.Platform, doer upstream.HTTPDoer) (up
 			"gateway: platform %q has unknown type %q (web recipes: %s)",
 			p.Name, p.Type, strings.Join(web.KnownNames(), ", "))
 	}
+	if recipe.Dedicated != "" {
+		return nil, fmt.Errorf(
+			"gateway: platform %q type %q is handled by the dedicated %s adapter, not the recipe engine",
+			p.Name, p.Type, recipe.Dedicated)
+	}
 	// A web platform's base URL is the origin for its recipe paths. Without one,
 	// derive it from the recipe's login URL so the config stays terse.
 	base := p.BaseURL
@@ -38,6 +44,31 @@ func (s *Server) buildWebAdapter(p *config.Platform, doer upstream.HTTPDoer) (up
 		return nil, fmt.Errorf("gateway: platform %q needs a base_url", p.Name)
 	}
 	return web.NewAdapter(p.Name, base, doer, recipe, s.vault, p.Headers), nil
+}
+
+// buildWorkBuddyAdapter builds the native WorkBuddy adapter. OAuth/chat settings
+// and the ACP fallback live here; login metadata stays in the web recipe registry
+// so the console can fall back to browser cookie capture.
+func (s *Server) buildWorkBuddyAdapter(p *config.Platform, doer upstream.HTTPDoer) (upstream.Adapter, error) {
+	// BaseURL may be empty: the adapter resolves it from X-Whalegate-Realm so a
+	// global account is not silently sent to the mainland host. The browser
+	// fallback follows the same resolved origin through LoginStartURL.
+	//
+	// Optional workspace routing: a team account may need conversations filed
+	// under a project. It is adapter configuration, never a header sent upstream.
+	projectID := headerValue(p.Headers, "X-Whalegate-Project-Id")
+	defaultModel := headerValue(p.Headers, "X-Whalegate-Model")
+	return workbuddy.NewAdapter(p.Name, p.BaseURL, doer, s.vault, p.Headers, projectID, defaultModel), nil
+}
+
+// headerValue reads a config header case-insensitively.
+func headerValue(headers map[string]string, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // originOf reduces an absolute URL to scheme://host.

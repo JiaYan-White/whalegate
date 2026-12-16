@@ -56,12 +56,57 @@ func (p *Pool) Acquire() []config.Account {
 	}
 	switch p.strategy {
 	case "failover":
+		// Priority order, not rotation: the weight field is documented as
+		// meaningless here, and the first healthy account should win.
 		return healthy
 	default: // round_robin
-		n := int(p.rr.Add(1))
-		shift := n % len(healthy)
-		return append(healthy[shift:], healthy[:shift]...)
+		return rotateWeighted(&p.rr, healthy)
 	}
+}
+
+// rotateWeighted returns healthy starting at an account chosen in proportion to
+// its weight, then wraps around. Every account appears exactly once, because the
+// returned list is also the failover order: a duplicate would retry the same
+// credential after a failure.
+//
+// Weight 2 vs 1 therefore means "starts the rotation twice as often", not "gets
+// twice as many entries". Actual request distribution follows the start choice,
+// since the first account is the one that normally serves the turn.
+func rotateWeighted(rr *atomic.Uint64, accounts []config.Account) []config.Account {
+	if len(accounts) <= 1 {
+		return accounts
+	}
+	total := 0
+	for _, a := range accounts {
+		total += clampWeight(a.Weight)
+	}
+	n := int(rr.Add(1)-1) % total
+	start := 0
+	for i, a := range accounts {
+		w := clampWeight(a.Weight)
+		if n < w {
+			start = i
+			break
+		}
+		n -= w
+	}
+	out := make([]config.Account, 0, len(accounts))
+	for k := 0; k < len(accounts); k++ {
+		out = append(out, accounts[(start+k)%len(accounts)])
+	}
+	return out
+}
+
+// clampWeight mirrors config's validation: it guards against a zero (unset)
+// weight and bounds the expansion so a huge value cannot overflow the cycle.
+func clampWeight(w int) int {
+	if w < 1 {
+		return 1
+	}
+	if w > 100 {
+		return 100
+	}
+	return w
 }
 
 // Cool marks an account unhealthy for d (e.g. after a 429 or 5xx).
@@ -80,3 +125,45 @@ func (p *Pool) Warm(label string) {
 
 // Size returns the account count.
 func (p *Pool) Size() int { return len(p.accounts) }
+
+// AccountState is a read-only view of one account's cooldown for the console.
+type AccountState struct {
+	Label             string
+	Cooling           bool
+	CooldownRemaining time.Duration
+	CooldownUntil     time.Time
+}
+
+// States snapshots every account's cooldown, in pool order.
+func (p *Pool) States() []AccountState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	out := make([]AccountState, 0, len(p.accounts))
+	for _, a := range p.accounts {
+		st := AccountState{Label: a.Label}
+		if until, ok := p.cooldown[a.Label]; ok && now.Before(until) {
+			st.Cooling = true
+			st.CooldownUntil = until
+			st.CooldownRemaining = until.Sub(now)
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// Ready reports whether at least one account is outside its cooldown.
+func (p *Pool) Ready() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.accounts) == 0 {
+		return false
+	}
+	now := time.Now()
+	for _, a := range p.accounts {
+		if until, ok := p.cooldown[a.Label]; !ok || !now.Before(until) {
+			return true
+		}
+	}
+	return false
+}

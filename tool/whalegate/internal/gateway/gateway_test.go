@@ -116,6 +116,7 @@ func TestUnconfiguredPlatformIsVisibleButUnavailable(t *testing.T) {
 	state := httptest.NewRecorder()
 	stateReq := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	stateReq.Host = "127.0.0.1:8787"
+	stateReq.RemoteAddr = "127.0.0.1:55555"
 	s.Handler().ServeHTTP(state, stateReq)
 	if state.Code != http.StatusOK || !strings.Contains(state.Body.String(), `"status":"unconfigured"`) || !strings.Contains(state.Body.String(), `"enabled":false`) {
 		t.Fatalf("console state status=%d body=%s", state.Code, state.Body.String())
@@ -127,6 +128,49 @@ func TestUnconfiguredPlatformIsVisibleButUnavailable(t *testing.T) {
 	s.Handler().ServeHTTP(rec, r)
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "platform_unconfigured") {
 		t.Fatalf("models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// WorkBuddy is a native web-session platform now. Without a saved login it must
+// be "ready" in the console and answer 401 login_required, not 501: the adapter
+// exists and only the user's cookie jar is missing.
+func TestWorkBuddyIsAReadyWebPlatform(t *testing.T) {
+	cfg := baseConfig(config.Platform{
+		Name: "workbuddy", Type: "workbuddy", Keys: []string{"LOCAL"},
+		Accounts: []config.Account{{Label: "login-required"}},
+	})
+	s := newTestServer(t, cfg)
+
+	state := httptest.NewRecorder()
+	stateReq := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	stateReq.Host = "127.0.0.1:8787"
+	stateReq.RemoteAddr = "127.0.0.1:55555"
+	s.Handler().ServeHTTP(state, stateReq)
+	if state.Code != http.StatusOK || strings.Contains(state.Body.String(), `"status":"unimplemented"`) {
+		t.Fatalf("console state status=%d body=%s", state.Code, state.Body.String())
+	}
+	if !strings.Contains(state.Body.String(), `"is_web":true`) {
+		t.Fatalf("workbuddy is not reported as a web platform: %s", state.Body.String())
+	}
+
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/p/workbuddy/v1/chat/completions",
+		strings.NewReader(`{"model":"workbuddy-default","messages":[{"role":"user","content":"hi"}]}`))
+	r.Header.Set("Authorization", "Bearer LOCAL")
+	r.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "login_required") {
+		t.Fatalf("chat status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	test := httptest.NewRecorder()
+	testReq := httptest.NewRequest(http.MethodPost, "/api/test?platform=workbuddy", nil)
+	testReq.Host = "127.0.0.1:8787"
+	testReq.RemoteAddr = "127.0.0.1:55555"
+	testReq.Header.Set("X-Whalegate", "1")
+	s.Handler().ServeHTTP(test, testReq)
+	if test.Code != http.StatusOK || !strings.Contains(test.Body.String(), "not logged in") {
+		t.Fatalf("console test status=%d body=%s", test.Code, test.Body.String())
 	}
 }
 
@@ -347,6 +391,49 @@ func TestFailoverOn401(t *testing.T) {
 	}
 	if calls < 2 {
 		t.Fatalf("expected retry across accounts, calls=%d", calls)
+	}
+}
+
+// A chat client may point at a Responses platform; the gateway translates the
+// body. Client-only fields such as messages/max_tokens/stream_options must not
+// be merged back into the Responses request.
+func TestChatBodyDoesNotLeakIntoResponsesUpstream(t *testing.T) {
+	var upstreamBody map[string]any
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &upstreamBody); err != nil {
+			t.Errorf("upstream body is not JSON: %v (%s)", err, body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_1","status":"completed","output":[]}`))
+	}))
+	defer up.Close()
+
+	cfg := baseConfig(config.Platform{
+		Name: "p", Type: "openai_responses", BaseURL: up.URL, Keys: []string{"K"},
+		Accounts: []config.Account{{Label: "m", APIKey: "UPSTREAM"}},
+	})
+	s := newTestServer(t, cfg)
+
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/p/p/v1/chat/completions", strings.NewReader(
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"stream_options":{"include_usage":true}}`))
+	r.Header.Set("Authorization", "Bearer K")
+	s.Handler().ServeHTTP(rec, r)
+	if rec.Code != 200 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	for _, foreign := range []string{"messages", "max_tokens", "stream_options"} {
+		if _, ok := upstreamBody[foreign]; ok {
+			t.Fatalf("chat field %q leaked into the Responses upstream body: %#v", foreign, upstreamBody)
+		}
+	}
+	if _, ok := upstreamBody["input"]; !ok {
+		t.Fatalf("translated request has no `input`: %#v", upstreamBody)
+	}
+	if _, ok := upstreamBody["max_output_tokens"]; !ok {
+		t.Fatalf("translated request lost max_output_tokens: %#v", upstreamBody)
 	}
 }
 

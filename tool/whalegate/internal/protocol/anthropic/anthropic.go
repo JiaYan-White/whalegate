@@ -17,8 +17,15 @@ type Request struct {
 	TopP          *float64        `json:"top_p,omitempty"`
 	TopK          *int            `json:"top_k,omitempty"`
 	StopSequences []string        `json:"stop_sequences,omitempty"`
+	Thinking      *Thinking       `json:"thinking,omitempty"`
 	Stream        bool            `json:"stream,omitempty"`
 	Metadata      *Metadata       `json:"metadata,omitempty"`
+}
+
+// Thinking enables extended thinking with a token budget.
+type Thinking struct {
+	Type         string `json:"type"` // enabled | disabled
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
 // Metadata is the request metadata block.

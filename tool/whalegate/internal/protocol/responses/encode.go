@@ -24,7 +24,7 @@ func EncodeRequest(r *ir.Request) ([]byte, error) {
 		MaxOutputTokens:   r.MaxOutputTokens,
 		Store:             r.Store,
 		Metadata:          r.Metadata,
-		ToolChoice:        r.ToolChoice,
+		ToolChoice:        EncodeToolChoice(r.ToolChoice),
 	}
 	stream := r.Stream
 	w.Stream = &stream
@@ -70,8 +70,20 @@ func EncodeRequest(r *ir.Request) ([]byte, error) {
 		return nil, err
 	}
 	base := map[string]any{}
-	if len(r.RawBody) > 0 {
-		_ = json.Unmarshal(r.RawBody, &base)
+	// Only a Responses-shaped client body may be used as the extras base. A chat
+	// or Messages body has `messages`/`max_tokens` at the top level; merging it
+	// would send parameters this endpoint rejects, breaking the gateway's own
+	// chat→Responses translation. SourceProtocol is empty only for requests
+	// constructed directly in tests, which are Responses-shaped by convention.
+	if len(r.RawBody) > 0 && (r.SourceProtocol == "" || r.SourceProtocol == ir.ProtocolResponses) {
+		if err := json.Unmarshal(r.RawBody, &base); err != nil {
+			base = map[string]any{}
+		}
+		// Defence in depth: never forward a foreign shape even if a caller
+		// forgets to tag the request.
+		if _, foreign := base["messages"]; foreign {
+			base = map[string]any{}
+		}
 	}
 	for k, v := range overlay {
 		base[k] = v

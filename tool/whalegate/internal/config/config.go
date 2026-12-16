@@ -33,7 +33,10 @@ type Config struct {
 	SessionDir string `yaml:"session_dir"`
 	// Platforms is the list of proxied platforms.
 	Platforms []Platform `yaml:"platforms"`
-	Limits    Limits     `yaml:"limits"`
+	// Auto is the optional aggregated route (/auto/v1/...). It picks a ready
+	// platform that advertises the requested model and fails over between them.
+	Auto   AutoConfig `yaml:"auto"`
+	Limits Limits     `yaml:"limits"`
 	// UnresolvedEnv lists ${VAR} references that expanded to an empty string.
 	// Without it the only symptom of a forgotten export is "no api_key", which
 	// does not say which variable to set.
@@ -113,6 +116,20 @@ type Platform struct {
 	// and its accounts may leave api_key empty.
 	Anonymous bool `yaml:"anonymous"`
 
+	// MaxConcurrentStreams / MaxConcurrentRequests cap concurrent turns on this
+	// platform only. Zero means "no per-platform cap" (the global limits still
+	// apply). Free tiers often allow one or a few concurrent requests per
+	// account, so this keeps one platform from eating the global pool.
+	MaxConcurrentStreams  int `yaml:"max_concurrent_streams"`
+	MaxConcurrentRequests int `yaml:"max_concurrent_requests"`
+	// RPM caps requests per minute sent to this platform. Zero disables the
+	// per-platform rate limit. A token bucket with a small burst is used.
+	RPM int `yaml:"rpm"`
+	// FirstByteTimeout bounds how long a streaming turn waits for the first
+	// upstream event (including response headers) before failing over. Zero
+	// means the 60s default.
+	FirstByteTimeout Duration `yaml:"first_byte_timeout"`
+
 	// Disabled is set during normalization when an API-key platform has no
 	// resolved credential. Keeping the platform in the config lets the console
 	// explain what is missing without preventing other platforms from starting.
@@ -172,10 +189,35 @@ func (p *Platform) IsWebSession() bool {
 	return webSessionTypes[p.Type]
 }
 
+// AutoConfig configures the aggregated /auto/v1 route.
+//
+// The route never reuses a platform's own key: it has its own keys (plus the
+// global auth.token and console-issued global/auto tokens), so enabling auto
+// routing does not silently widen which local keys can reach which upstreams.
+type AutoConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Keys is the set of local tokens accepted on /auto/v1/... — not upstream
+	// credentials.
+	Keys []string `yaml:"keys"`
+	// Key is shorthand for a single-element Keys.
+	Key string `yaml:"key"`
+	// Platforms is the candidate order. Empty means every ready platform in
+	// config.yaml order.
+	Platforms []string `yaml:"platforms"`
+	// Strategy is "failover" (default: priority order) or "round_robin".
+	Strategy string `yaml:"strategy"`
+}
+
 // Limits bounds concurrency. Zero means "use the built-in default".
 type Limits struct {
-	MaxConcurrentStreams int   `yaml:"max_concurrent_streams"`
-	MaxBodyBytes         int64 `yaml:"max_body_bytes"`
+	// MaxConcurrentStreams caps simultaneous SSE turns.
+	MaxConcurrentStreams int `yaml:"max_concurrent_streams"`
+	// MaxConcurrentRequests caps simultaneous non-streaming turns. They are
+	// counted separately because a stream holds its slot for the whole response
+	// while a non-stream request returns once; sharing one pool would let a slow
+	// stream starve every short call.
+	MaxConcurrentRequests int   `yaml:"max_concurrent_requests"`
+	MaxBodyBytes          int64 `yaml:"max_body_bytes"`
 }
 
 // Duration is a time.Duration that unmarshals from "300s" / "2m".
@@ -368,6 +410,18 @@ func (c *Config) normalize() error {
 		if p.BaseURL == "" && !p.IsWebSession() {
 			return fmt.Errorf("config: platform %q has no base_url", p.Name)
 		}
+		if p.Timeout < 0 {
+			return fmt.Errorf("config: platform %q has a negative timeout", p.Name)
+		}
+		if p.FirstByteTimeout < 0 {
+			return fmt.Errorf("config: platform %q has a negative first_byte_timeout", p.Name)
+		}
+		if p.MaxConcurrentStreams < 0 || p.MaxConcurrentRequests < 0 {
+			return fmt.Errorf("config: platform %q concurrency limits must be >= 0", p.Name)
+		}
+		if p.RPM < 0 {
+			return fmt.Errorf("config: platform %q rpm must be >= 0", p.Name)
+		}
 		if p.Listen != "" {
 			if listens[p.Listen] {
 				return fmt.Errorf("config: listen address %q is used twice", p.Listen)
@@ -418,6 +472,14 @@ func (c *Config) normalize() error {
 					p.DisabledReason = fmt.Sprintf("account %q has no api_key%s", a.Label, p.envHint())
 				}
 			}
+			// Weight is the share of round-robin starts this account gets; it is
+			// meaningless for failover, where list order is the priority. Zero
+			// means unset; a negative or absurd value is a typo, and multiplying
+			// it into the rotation would only skew traffic silently.
+			if a.Weight < 0 || a.Weight > 100 {
+				return fmt.Errorf("config: platform %q account %q weight must be between 0 and 100, got %d",
+					p.Name, a.Label, a.Weight)
+			}
 			if a.Weight == 0 {
 				a.Weight = 1
 			}
@@ -434,11 +496,52 @@ func (c *Config) normalize() error {
 		}
 		paths[p.Name] = true
 	}
+	if c.Auto.Key != "" {
+		c.Auto.Keys = append(c.Auto.Keys, c.Auto.Key)
+		c.Auto.Key = ""
+	}
+	c.Auto.Keys = dedupeStrings(c.Auto.Keys)
+	c.Auto.Platforms = dedupeStrings(c.Auto.Platforms)
+	switch c.Auto.Strategy {
+	case "":
+		c.Auto.Strategy = "failover"
+	case "failover", "round_robin":
+	default:
+		return fmt.Errorf("config: auto.strategy has unknown value %q", c.Auto.Strategy)
+	}
+	if len(c.Auto.Keys) == 0 && c.Auth.Token != "" {
+		c.Auto.Keys = []string{c.Auth.Token}
+	}
+	if c.Auto.Enabled {
+		if len(c.Auto.Keys) == 0 {
+			return fmt.Errorf("config: auto is enabled but has no keys (set auto.keys or auth.token)")
+		}
+		for _, name := range c.Auto.Platforms {
+			if c.PlatformByName(name) == nil {
+				return fmt.Errorf("config: auto.platforms names unknown platform %q", name)
+			}
+		}
+	}
 	if len(c.Auth.CORSOrigins) == 0 {
 		c.Auth.CORSOrigins = []string{"http://127.0.0.1", "http://localhost"}
 	}
+	// Zero means "use the default", but a negative value is a typo, not a
+	// request: make(chan struct{}, -1) panics and http.MaxBytesReader with a
+	// negative limit rejects everything, so fail at load instead.
+	if c.Limits.MaxConcurrentStreams < 0 {
+		return fmt.Errorf("config: limits.max_concurrent_streams must be >= 0, got %d", c.Limits.MaxConcurrentStreams)
+	}
+	if c.Limits.MaxConcurrentRequests < 0 {
+		return fmt.Errorf("config: limits.max_concurrent_requests must be >= 0, got %d", c.Limits.MaxConcurrentRequests)
+	}
+	if c.Limits.MaxBodyBytes < 0 {
+		return fmt.Errorf("config: limits.max_body_bytes must be >= 0, got %d", c.Limits.MaxBodyBytes)
+	}
 	if c.Limits.MaxConcurrentStreams == 0 {
 		c.Limits.MaxConcurrentStreams = 64
+	}
+	if c.Limits.MaxConcurrentRequests == 0 {
+		c.Limits.MaxConcurrentRequests = 128
 	}
 	if c.Limits.MaxBodyBytes == 0 {
 		c.Limits.MaxBodyBytes = 32 << 20

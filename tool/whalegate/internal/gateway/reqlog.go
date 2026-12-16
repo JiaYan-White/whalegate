@@ -16,21 +16,24 @@ import (
 // renamed, and no field carries `omitempty`, because the page reads a zero
 // status or an empty model as a value, not as an absent key.
 type RequestRecord struct {
-	Time         time.Time `json:"time"`
-	Method       string    `json:"method"`
-	Path         string    `json:"path"`
-	Platform     string    `json:"platform"`
-	Model        string    `json:"model"`
-	Account      string    `json:"account"`
-	ClientKey    string    `json:"client_key"`
-	Status       int       `json:"status"`
-	DurationMS   int64     `json:"duration_ms"`
-	Stream       bool      `json:"stream"`
-	InputTokens  int       `json:"input_tokens"`
-	OutputTokens int       `json:"output_tokens"`
-	CachedTokens int       `json:"cached_tokens"`
-	Error        string    `json:"error"`
-	ErrorCode    string    `json:"error_code"`
+	Time     time.Time `json:"time"`
+	Method   string    `json:"method"`
+	Path     string    `json:"path"`
+	Platform string    `json:"platform"`
+	// RoutePlatform names the concrete platform that served an auto-routed
+	// request; empty for direct /p/<platform> traffic (Platform already says it).
+	RoutePlatform string `json:"route_platform"`
+	Model         string `json:"model"`
+	Account       string `json:"account"`
+	ClientKey     string `json:"client_key"`
+	Status        int    `json:"status"`
+	DurationMS    int64  `json:"duration_ms"`
+	Stream        bool   `json:"stream"`
+	InputTokens   int    `json:"input_tokens"`
+	OutputTokens  int    `json:"output_tokens"`
+	CachedTokens  int    `json:"cached_tokens"`
+	Error         string `json:"error"`
+	ErrorCode     string `json:"error_code"`
 }
 
 // requestLog is a bounded ring of request records, oldest first. It mirrors the
@@ -96,6 +99,16 @@ func (q *reqRec) setModel(model string) {
 	}
 	q.mu.Lock()
 	q.rec.Model = model
+	q.mu.Unlock()
+}
+
+// setRoutePlatform records the concrete platform chosen for an auto request.
+func (q *reqRec) setRoutePlatform(name string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.rec.RoutePlatform = name
 	q.mu.Unlock()
 }
 

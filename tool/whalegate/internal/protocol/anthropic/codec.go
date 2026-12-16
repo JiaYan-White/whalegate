@@ -15,10 +15,17 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		return nil, fmt.Errorf("anthropic: invalid request json: %w", err)
 	}
 	out := &ir.Request{
-		Model:       r.Model,
-		Temperature: r.Temperature,
-		TopP:        r.TopP,
-		Stream:      r.Stream,
+		Model:          r.Model,
+		SourceProtocol: ir.ProtocolMessages,
+		Temperature:    r.Temperature,
+		TopP:           r.TopP,
+		TopK:           r.TopK,
+		StopSequences:  r.StopSequences,
+		Stream:         r.Stream,
+	}
+	if r.Thinking != nil && r.Thinking.Type == "enabled" {
+		budget := r.Thinking.BudgetTokens
+		out.Reasoning = &ir.Reasoning{BudgetTokens: &budget}
 	}
 	if r.MaxTokens > 0 {
 		n := r.MaxTokens
@@ -52,8 +59,12 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		})
 	}
 	if r.ToolChoice != nil {
-		if b, err := json.Marshal(toolChoiceToIR(r.ToolChoice)); err == nil {
-			out.ToolChoice = b
+		out.ToolChoice = toolChoiceToIR(r.ToolChoice)
+		// Anthropic folds "do not run tools in parallel" into tool_choice; the IR
+		// keeps it as the dialect-neutral parallel_tool_calls flag.
+		if r.ToolChoice.DisableParallelToolUse {
+			no := false
+			out.ParallelToolCalls = &no
 		}
 	}
 	return out, nil
@@ -196,16 +207,16 @@ func toolResultText(raw json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
-func toolChoiceToIR(tc *ToolChoice) map[string]any {
+func toolChoiceToIR(tc *ToolChoice) *ir.ToolChoice {
 	switch tc.Type {
 	case "any":
-		return map[string]any{"type": "required"}
+		return &ir.ToolChoice{Mode: ir.ToolChoiceRequired}
 	case "tool":
-		return map[string]any{"type": "function", "name": tc.Name}
+		return &ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: tc.Name}
 	case "none":
-		return map[string]any{"type": "none"}
+		return &ir.ToolChoice{Mode: ir.ToolChoiceNone}
 	default:
-		return map[string]any{"type": "auto"}
+		return &ir.ToolChoice{Mode: ir.ToolChoiceAuto}
 	}
 }
 
@@ -224,6 +235,8 @@ func DecodeResponse(body []byte) ([]ir.Item, *ir.Usage, string, error) {
 		finish = ir.FinishToolCalls
 	case "max_tokens":
 		finish = ir.FinishLength
+	case "refusal":
+		finish = ir.FinishContent
 	}
 	return items, usage, finish, nil
 }

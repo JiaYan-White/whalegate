@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"whalegate/internal/upstream"
+	"whalegate/internal/upstream/web"
 )
 
 // 上游报错翻译层。
@@ -64,7 +65,7 @@ func explainUpstream(platform string, ue *upstream.UpstreamError) (code, msg str
 	case ue.Status == 429:
 		return "upstream_rate_limited", advice(
 			who+"限流了（429）",
-			"等几秒再试；免 key 的公共通道更容易撞限流，多配几个平台或用 auto 入口让它自动改道",
+			"等几秒再试；免 key 的公共通道更容易撞限流，可换一个平台或稍后再试",
 			raw,
 		)
 	case ue.Status == 400 || ue.Status == 422:
@@ -99,6 +100,10 @@ func explainGeneric(err error) (code, msg string) {
 // streamErrorText 给"响应头已经发出去了"的情况用：此时改不了状态码，只能把
 // 一句人话塞进 SSE 的 error 事件里。code 一并带上前缀，客户端日志里还能分类。
 func (s *Server) streamErrorText(platform string, err error) string {
+	var unimplemented *web.UnimplementedError
+	if errors.As(err, &unimplemented) {
+		return "not_implemented: " + unimplemented.Detail
+	}
 	var ue *upstream.UpstreamError
 	if errors.As(err, &ue) {
 		code, msg := explainUpstream(platform, ue)

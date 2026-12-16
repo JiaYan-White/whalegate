@@ -304,6 +304,7 @@ func TestRequestsEndpointIsLoopbackOnly(t *testing.T) {
 	s := newTestServer(t, baseConfig())
 	req := httptest.NewRequest(http.MethodGet, "/api/requests", nil)
 	req.Host = "evil.example:8787"
+	req.RemoteAddr = "127.0.0.1:55555"
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {

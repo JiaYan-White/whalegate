@@ -12,6 +12,20 @@ package ir
 
 import "encoding/json"
 
+// Protocol names a client-facing wire dialect.
+//
+// It tags a decoded request so downstream encoders can tell whether RawBody is
+// shaped like their own protocol. This matters for the Responses encoder: a chat
+// client's body has `messages` and `max_tokens`, which are invalid parameters on
+// a Responses upstream and must not be merged into the outbound request.
+type Protocol string
+
+const (
+	ProtocolResponses Protocol = "responses"
+	ProtocolChat      Protocol = "chat"
+	ProtocolMessages  Protocol = "messages"
+)
+
 // Role is the speaker of a message item.
 type Role string
 
@@ -119,9 +133,43 @@ type Tool struct {
 }
 
 // Reasoning mirrors the reasoning effort/summary knobs of a request.
+//
+// BudgetTokens is Anthropic's extended-thinking budget. It has no Responses or
+// Chat equivalent, so a cross-dialect hop drops it rather than inventing an
+// effort level the client never asked for.
 type Reasoning struct {
-	Effort  string
-	Summary string
+	Effort       string
+	Summary      string
+	BudgetTokens *int
+}
+
+// ToolChoiceMode is the canonical, protocol-neutral way of asking the model to
+// use tools.
+//
+// Every dialect expresses the same four intents with different JSON:
+//
+//	canonical  responses                     chat                                  anthropic
+//	auto       "auto"                        "auto"                                {"type":"auto"}
+//	required   "required"                    "required"                            {"type":"any"}
+//	none       "none"                        "none"                                {"type":"none"}
+//	function   {"type":"function","name":X}  {"type":"function","function":{...}}  {"type":"tool","name":X}
+//
+// The IR stores the intent, not any one dialect's encoding: forwarding Anthropic's
+// {"type":"tool"} to a chat upstream would otherwise be silently invalid.
+type ToolChoiceMode string
+
+const (
+	ToolChoiceAuto     ToolChoiceMode = "auto"
+	ToolChoiceRequired ToolChoiceMode = "required"
+	ToolChoiceNone     ToolChoiceMode = "none"
+	ToolChoiceFunction ToolChoiceMode = "function"
+)
+
+// ToolChoice is a canonical tool-selection request. Name is set only for
+// ToolChoiceFunction.
+type ToolChoice struct {
+	Mode ToolChoiceMode
+	Name string
 }
 
 // TextConfig mirrors the structured-output knobs of a request.
@@ -153,13 +201,18 @@ type Request struct {
 	Input        []Item
 	Tools        []Tool
 
-	ToolChoice        json.RawMessage
+	ToolChoice        *ToolChoice
 	ParallelToolCalls *bool
 
 	Temperature     *float64
 	TopP            *float64
+	TopK            *int
 	MaxOutputTokens *int
-	Stream          bool
+	// StopSequences is the canonical form of chat's "stop" and Anthropic's
+	// "stop_sequences". Responses has no such parameter, so that dialect keeps
+	// the client's own copy via RawBody and drops it when translating in.
+	StopSequences []string
+	Stream        bool
 
 	// Store is nil when the client did not say. Codex sends false, so the
 	// gateway must work without server-side response storage.
@@ -170,10 +223,17 @@ type Request struct {
 	Reasoning *Reasoning
 	Text      *TextConfig
 
+	// SourceProtocol records the dialect RawBody arrived in. It is set by the
+	// protocol decoders, never by callers that build a Request directly.
+	SourceProtocol Protocol
+
 	// RawBody is the original client request JSON. Adapters that re-encode a
 	// request merge their modelled fields over this base so fields the IR does
 	// not model (include, truncation, prompt_cache_key, ...) are preserved. It
 	// is nil for requests that did not arrive as JSON.
+	//
+	// RawBody is only safe to merge when SourceProtocol matches the adapter's
+	// own dialect: it is the CLIENT's JSON, not an IR-shaped document.
 	RawBody json.RawMessage
 }
 

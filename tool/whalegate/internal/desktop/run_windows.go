@@ -25,20 +25,151 @@ var ErrRuntimeMissing = errors.New("desktop: Microsoft Edge WebView2 runtime is 
 var (
 	kernel32DLL         = syscall.NewLazyDLL("kernel32.dll")
 	advapi32DLL         = syscall.NewLazyDLL("advapi32.dll")
+	user32DLL           = syscall.NewLazyDLL("user32.dll")
+	gdi32DLL            = syscall.NewLazyDLL("gdi32.dll")
+	shcoreDLL           = syscall.NewLazyDLL("shcore.dll")
 	getCurrentProcess   = kernel32DLL.NewProc("GetCurrentProcess")
 	openProcessToken    = advapi32DLL.NewProc("OpenProcessToken")
 	getTokenInformation = advapi32DLL.NewProc("GetTokenInformation")
 	closeHandle         = kernel32DLL.NewProc("CloseHandle")
+
+	setProcessDpiAwarenessContext = user32DLL.NewProc("SetProcessDpiAwarenessContext")
+	setProcessDPIAware            = user32DLL.NewProc("SetProcessDPIAware")
+	getDpiForSystem               = user32DLL.NewProc("GetDpiForSystem")
+	getDC                         = user32DLL.NewProc("GetDC")
+	releaseDC                     = user32DLL.NewProc("ReleaseDC")
+	getDeviceCaps                 = gdi32DLL.NewProc("GetDeviceCaps")
+	systemParametersInfoW         = user32DLL.NewProc("SystemParametersInfoW")
+	setProcessDpiAwareness        = shcoreDLL.NewProc("SetProcessDpiAwareness")
+	setWindowPos                  = user32DLL.NewProc("SetWindowPos")
+	setForegroundWindow           = user32DLL.NewProc("SetForegroundWindow")
+	showWindow                    = user32DLL.NewProc("ShowWindow")
+)
+
+const (
+	// HWND_TOPMOST/HWND_NOTOPMOST are the pseudo-handles -1/-2.
+	hwndTopmost    = ^uintptr(0)
+	hwndNotTopmost = ^uintptr(1)
+	swRestore      = 9
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
+	swpShowWindow  = 0x0040
 )
 
 const tokenIntegrityLevel = 25
 
-// lowIntegrityProcess detects DSH's Low IL workspace sandbox. WebView2 cannot
-// create a controller from a Low IL host, but the loopback web console still
-// works in the default browser.
-func lowIntegrityProcess() bool {
-	rid, ok := lowIntegrityProcessRID()
-	return ok && rid < 0x2000
+// callIfAvailable invokes a lazily loaded Win32 function, reporting false when
+// the entry point does not exist on this Windows version instead of panicking.
+func callIfAvailable(proc *syscall.LazyProc, args ...uintptr) (uintptr, bool) {
+	if proc.Find() != nil {
+		return 0, false
+	}
+	r, _, _ := proc.Call(args...)
+	return r, true
+}
+
+// enableDPIAwareness opts the process into per-monitor DPI awareness before any
+// window exists. Without it Windows treats the process as DPI-unaware and DWM
+// bitmap-upscales the whole window on scaled displays, which is what makes text
+// and borders look blurry. Falls back to older APIs for Windows versions that
+// lack per-monitor v2.
+func enableDPIAwareness() {
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is (HANDLE)-4.
+	if r, ok := callIfAvailable(setProcessDpiAwarenessContext, ^uintptr(3)); ok && r != 0 {
+		return
+	}
+	// PROCESS_PER_MONITOR_DPI_AWARE = 2, returns S_OK (0) on success.
+	if r, ok := callIfAvailable(setProcessDpiAwareness, 2); ok && r == 0 {
+		return
+	}
+	if r, ok := callIfAvailable(setProcessDPIAware); ok && r != 0 {
+		return
+	}
+}
+
+// systemDPI returns the primary monitor's DPI (96 = 100% scaling).
+func systemDPI() int {
+	if r, ok := callIfAvailable(getDpiForSystem); ok && r != 0 {
+		return int(r)
+	}
+	if hdc, ok := callIfAvailable(getDC, 0); ok && hdc != 0 {
+		defer callIfAvailable(releaseDC, 0, hdc)
+		// LOGPIXELSX = 88
+		if r, ok := callIfAvailable(getDeviceCaps, hdc, 88); ok && r > 0 {
+			return int(r)
+		}
+	}
+	return 96
+}
+
+// workArea returns the primary monitor's usable rectangle in physical pixels.
+func workArea() (int, int, bool) {
+	var r struct{ Left, Top, Right, Bottom int32 }
+	// SPI_GETWORKAREA = 0x0030
+	if _, ok := callIfAvailable(systemParametersInfoW, 0x0030, 0, uintptr(unsafe.Pointer(&r)), 0); ok &&
+		r.Right > r.Left && r.Bottom > r.Top {
+		return int(r.Right - r.Left), int(r.Bottom - r.Top), true
+	}
+	return 0, 0, false
+}
+
+// scaleDIP converts device-independent pixels to physical pixels at dpi,
+// rounding to the nearest pixel.
+func scaleDIP(dip, dpi int) int {
+	if dip <= 0 {
+		return 0
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	return (dip*dpi + 48) / 96
+}
+
+// fitWindowSize scales the desired window dimensions and keeps them inside the
+// monitor work area, leaving a 16 DIP margin on each side. Passing a work area
+// of 0 skips clamping.
+func fitWindowSize(dipW, dipH, dpi, workW, workH int) (int, int) {
+	w, h := scaleDIP(dipW, dpi), scaleDIP(dipH, dpi)
+	margin := scaleDIP(16, dpi)
+	if workW > 0 {
+		maxW := workW - 2*margin
+		if maxW < 480 {
+			maxW = workW
+		}
+		if maxW > 0 && w > maxW {
+			w = maxW
+		}
+	}
+	if workH > 0 {
+		maxH := workH - 2*margin
+		if maxH < 360 {
+			maxH = workH
+		}
+		if maxH > 0 && h > maxH {
+			h = maxH
+		}
+	}
+	return w, h
+}
+
+// bringToFront puts the new window above the window that launched it.
+//
+// SetForegroundWindow can be refused when the caller was not started by the
+// foreground process. A short topmost pass changes the z-order regardless of
+// that foreground lock, then the window returns to the normal band; ShowWindow
+// also restores a window the runtime created minimized.
+func bringToFront(view webview2.WebView) {
+	hwnd := view.Window()
+	if hwnd == nil {
+		return
+	}
+	h := uintptr(hwnd)
+	_, _, _ = showWindow.Call(h, swRestore)
+	_, _, _ = setWindowPos.Call(h, hwndTopmost, 0, 0, 0, 0,
+		swpNoSize|swpNoMove|swpShowWindow)
+	_, _, _ = setWindowPos.Call(h, hwndNotTopmost, 0, 0, 0, 0,
+		swpNoSize|swpNoMove|swpShowWindow)
+	_, _, _ = setForegroundWindow.Call(h)
 }
 
 // lowIntegrityProcessRID reports the token integrity RID when it can be read.
@@ -65,15 +196,18 @@ func tokenIntegrityRID(token uintptr) (uint32, bool) {
 	if ok == 0 {
 		return 0, false
 	}
-	sid := *(*uintptr)(unsafe.Pointer(&buf[0]))
-	if sid == 0 {
+	// Keep the SID pointer as unsafe.Pointer and do arithmetic with unsafe.Add.
+	// Converting uintptr back to unsafe.Pointer is what vet flags: the GC is
+	// allowed to move the object in between, and the check is right to complain.
+	sid := *(*unsafe.Pointer)(unsafe.Pointer(&buf[0]))
+	if sid == nil {
 		return 0, false
 	}
-	count := *(*byte)(unsafe.Pointer(sid + 1))
+	count := *(*byte)(unsafe.Add(sid, 1))
 	if count == 0 {
 		return 0, false
 	}
-	return *(*uint32)(unsafe.Pointer(sid + uintptr(8+4*(count-1)))), true
+	return *(*uint32)(unsafe.Add(sid, uintptr(8+4*(count-1)))), true
 }
 
 func lowIntegrityRID(rid uint32, ok bool) bool { return ok && rid < 0x2000 }
@@ -103,6 +237,7 @@ func Run(opts Options, log *slog.Logger) error {
 	if log == nil {
 		log = slog.Default()
 	}
+	enableDPIAwareness()
 	rid, inspected := lowIntegrityProcessRID()
 	if inspected && lowIntegrityRID(rid, inspected) {
 		log.Warn("low-integrity process cannot host WebView2; using browser console", "integrity_rid", rid)
@@ -114,11 +249,15 @@ func Run(opts Options, log *slog.Logger) error {
 	}
 	width, height := opts.Width, opts.Height
 	if width == 0 {
-		width = 900
+		width = 1160
 	}
 	if height == 0 {
-		height = 620
+		height = 740
 	}
+	dpi := systemDPI()
+	workW, workH, _ := workArea()
+	widthPx, heightPx := fitWindowSize(int(width), int(height), dpi, workW, workH)
+	log.Debug("desktop window", "dpi", dpi, "width", widthPx, "height", heightPx)
 	dp, err := dataPath()
 	if err != nil {
 		return fmt.Errorf("desktop: locate cache dir: %w", err)
@@ -130,8 +269,8 @@ func Run(opts Options, log *slog.Logger) error {
 		DataPath:  dp,
 		WindowOptions: webview2.WindowOptions{
 			Title:  title,
-			Width:  width,
-			Height: height,
+			Width:  uint(widthPx),
+			Height: uint(heightPx),
 			Center: true,
 		},
 	})
@@ -144,6 +283,7 @@ func Run(opts Options, log *slog.Logger) error {
 	defer w.Destroy()
 
 	w.Navigate(opts.URL)
+	bringToFront(w)
 	w.Run()
 
 	// The message loop has returned: the window is destroyed and the servers can

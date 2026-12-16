@@ -43,6 +43,82 @@ func TestClientChatFoldsToMessages(t *testing.T) {
 	}
 }
 
+// TestToolChoiceUsesChatShape is the cross-dialect regression: an Anthropic or
+// Responses client asks for a named tool with {"type":"function","name":X}, but
+// chat requires the name nested under "function". Sending the flat form makes an
+// OpenAI-compatible upstream reject the request.
+func TestToolChoiceUsesChatShape(t *testing.T) {
+	cases := []struct {
+		in   *ir.ToolChoice
+		want string
+	}{
+		{&ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: "lookup"}, `{"type":"function","function":{"name":"lookup"}}`},
+		{&ir.ToolChoice{Mode: ir.ToolChoiceRequired}, `"required"`},
+		{&ir.ToolChoice{Mode: ir.ToolChoiceNone}, `"none"`},
+		{&ir.ToolChoice{Mode: ir.ToolChoiceAuto}, `"auto"`},
+	}
+	for _, tc := range cases {
+		body, err := EncodeRequest(&ir.Request{
+			Model:      "m",
+			ToolChoice: tc.in,
+			Input: []ir.Item{{
+				Kind: ir.KindMessage, Role: ir.RoleUser,
+				Content: []ir.Part{{Type: ir.PartInputText, Text: "hi"}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if string(got["tool_choice"]) != tc.want {
+			t.Errorf("tool_choice = %s, want %s", got["tool_choice"], tc.want)
+		}
+	}
+}
+
+// TestDecodeStopAndNestedToolChoice covers chat's own two shapes: a "stop"
+// string-or-array and a named tool_choice nested under "function".
+func TestDecodeStopAndNestedToolChoice(t *testing.T) {
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],
+		"stop":["A","B"],
+		"tool_choice":{"type":"function","function":{"name":"lookup"}}}`
+	req, err := DecodeRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(req.StopSequences) != 2 || req.StopSequences[1] != "B" {
+		t.Fatalf("stop = %v", req.StopSequences)
+	}
+	if req.ToolChoice == nil || req.ToolChoice.Mode != ir.ToolChoiceFunction || req.ToolChoice.Name != "lookup" {
+		t.Fatalf("tool_choice = %+v", req.ToolChoice)
+	}
+}
+
+// TestEncodeStopFromIR checks the canonical stop list reaches chat as "stop".
+func TestEncodeStopFromIR(t *testing.T) {
+	body, err := EncodeRequest(&ir.Request{
+		Model:         "m",
+		StopSequences: []string{"DONE"},
+		Input: []ir.Item{{
+			Kind: ir.KindMessage, Role: ir.RoleUser,
+			Content: []ir.Part{{Type: ir.PartInputText, Text: "hi"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if string(got["stop"]) != `"DONE"` {
+		t.Errorf("stop = %s", got["stop"])
+	}
+}
+
 // TestEncodeRequestCollapsesToolCalls is the regression for the "tool message
 // without a preceding assistant tool_calls" 400: consecutive IR function calls
 // must fold into a single assistant message.

@@ -394,6 +394,7 @@ func TestTokenRequestErrors(t *testing.T) {
 	// The token surface stays loopback-only, like the other console routes.
 	r := httptest.NewRequest(http.MethodGet, "/api/tokens", nil)
 	r.Host = "192.168.1.9:8787"
+	r.RemoteAddr = "127.0.0.1:55555"
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, r)
 	if rec.Code != http.StatusForbidden {

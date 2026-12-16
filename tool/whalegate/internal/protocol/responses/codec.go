@@ -16,6 +16,7 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 	}
 	out := &ir.Request{
 		Model:              r.Model,
+		SourceProtocol:     ir.ProtocolResponses,
 		Instructions:       r.Instructions,
 		ParallelToolCalls:  r.ParallelToolCalls,
 		Temperature:        r.Temperature,
@@ -25,7 +26,7 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		Store:              r.Store,
 		PreviousResponseID: r.PreviousResponseID,
 		Metadata:           r.Metadata,
-		ToolChoice:         r.ToolChoice,
+		ToolChoice:         decodeToolChoice(r.ToolChoice),
 	}
 	if r.Reasoning != nil {
 		out.Reasoning = &ir.Reasoning{Effort: r.Reasoning.Effort, Summary: r.Reasoning.Summary}
@@ -49,6 +50,62 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		out.Tools = append(out.Tools, decodeTool(t))
 	}
 	return out, nil
+}
+
+// decodeToolChoice maps "auto"/"required"/"none" or a named tool object onto the
+// canonical IR form. An unrecognised shape yields nil, which leaves the client's
+// original tool_choice in place through RawBody when the upstream also speaks
+// Responses.
+func decodeToolChoice(raw json.RawMessage) *ir.ToolChoice {
+	t := strings.TrimSpace(string(raw))
+	if t == "" || t == "null" {
+		return nil
+	}
+	if strings.HasPrefix(t, `"`) {
+		var mode string
+		if err := json.Unmarshal(raw, &mode); err != nil {
+			return nil
+		}
+		switch ir.ToolChoiceMode(mode) {
+		case ir.ToolChoiceAuto, ir.ToolChoiceRequired, ir.ToolChoiceNone:
+			return &ir.ToolChoice{Mode: ir.ToolChoiceMode(mode)}
+		}
+		return nil
+	}
+	var obj struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil
+	}
+	if (obj.Type == "function" || obj.Type == "custom") && obj.Name != "" {
+		return &ir.ToolChoice{Mode: ir.ToolChoiceFunction, Name: obj.Name}
+	}
+	return nil
+}
+
+// EncodeToolChoice renders the canonical form as Responses "tool_choice": the
+// bare strings for the modes, an object for a named tool.
+func EncodeToolChoice(tc *ir.ToolChoice) json.RawMessage {
+	if tc == nil {
+		return nil
+	}
+	switch tc.Mode {
+	case ir.ToolChoiceAuto, ir.ToolChoiceRequired, ir.ToolChoiceNone:
+		b, _ := json.Marshal(string(tc.Mode))
+		return b
+	case ir.ToolChoiceFunction:
+		if tc.Name == "" {
+			return nil
+		}
+		b, _ := json.Marshal(struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}{"function", tc.Name})
+		return b
+	}
+	return nil
 }
 
 // decodeTool maps one wire tool into the IR, keeping raw JSON for built-in tools.

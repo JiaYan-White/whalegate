@@ -136,21 +136,42 @@ func conversationKey(req *ir.Request) string {
 	return ""
 }
 
+// UnimplementedError reports a recipe that can capture a login but cannot carry
+// a chat yet. It is typed so the gateway and console can answer with a clear
+// "not implemented" instead of a generic internal error.
+type UnimplementedError struct {
+	Platform string
+	Detail   string
+}
+
+func (e *UnimplementedError) Error() string {
+	return fmt.Sprintf("web: platform %q is not usable yet: %s", e.Platform, e.Detail)
+}
+
+// usable refuses turns for a recipe that is intentionally incomplete.
+//
+// Both Stream and Complete must call it: a platform marked unimplemented has no
+// ChatPath or body, so Complete would otherwise fail with a JSON-template error
+// instead of the explanation the recipe carries.
+func (a *Adapter) usable() error {
+	if a.Recipe.Unimplemented != "" {
+		return &UnimplementedError{Platform: a.Platform, Detail: a.Recipe.Unimplemented}
+	}
+	return nil
+}
+
 // Stream performs a streaming turn.
 func (a *Adapter) Stream(ctx context.Context, req *ir.Request, cred upstream.Credential, emit func(*ir.Event) error) (*upstream.Result, error) {
-	if a.Recipe.Unimplemented != "" {
-		return nil, fmt.Errorf("web: platform %q is not usable yet: %s", a.Platform, a.Recipe.Unimplemented)
+	if err := a.usable(); err != nil {
+		return nil, err
 	}
 	cookies, sess, err := a.credentialCookies(cred)
 	if err != nil {
 		return nil, err
 	}
-	key := conversationKey(req)
-	if key != "" {
-		mu := a.locks.acquire(key)
-		defer a.locks.release(key, mu)
-		mu.Lock()
-		defer mu.Unlock()
+	if key := conversationKey(req); key != "" {
+		unlock := a.locks.lock(key)
+		defer unlock()
 	}
 
 	body, err := renderBody(a.Recipe.Body, req, conversationFrom(req))
@@ -158,14 +179,14 @@ func (a *Adapter) Stream(ctx context.Context, req *ir.Request, cred upstream.Cre
 		return nil, err
 	}
 	h := a.headers(cookies, sess)
-	status, reader, err := a.do(ctx, "POST", a.Recipe.ChatPath, h, body)
+	status, header, reader, err := a.do(ctx, "POST", a.Recipe.ChatPath, h, body)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		data, _ := io.ReadAll(reader)
+		data := upstream.ReadErrorBody(reader)
 		reader.Close()
-		return nil, classifyStatus(status, data)
+		return nil, classifyStatus(status, header.Get("Retry-After"), data)
 	}
 	defer reader.Close()
 
@@ -210,16 +231,16 @@ func (a *Adapter) Stream(ctx context.Context, req *ir.Request, cred upstream.Cre
 // Complete performs a non-streaming turn by reading the same endpoint without
 // asking for SSE, which some platforms honour and others ignore.
 func (a *Adapter) Complete(ctx context.Context, req *ir.Request, cred upstream.Credential) (*upstream.Result, error) {
+	if err := a.usable(); err != nil {
+		return nil, err
+	}
 	cookies, sess, err := a.credentialCookies(cred)
 	if err != nil {
 		return nil, err
 	}
-	key := conversationKey(req)
-	if key != "" {
-		mu := a.locks.acquire(key)
-		defer a.locks.release(key, mu)
-		mu.Lock()
-		defer mu.Unlock()
+	if key := conversationKey(req); key != "" {
+		unlock := a.locks.lock(key)
+		defer unlock()
 	}
 
 	body, err := renderBody(a.Recipe.Body, req, conversationFrom(req))
@@ -230,12 +251,12 @@ func (a *Adapter) Complete(ctx context.Context, req *ir.Request, cred upstream.C
 	delete(h, "Accept")
 	h["Accept"] = "application/json"
 
-	status, data, err := a.doJSON(ctx, h, body)
+	status, header, data, err := a.doJSON(ctx, h, body)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, classifyStatus(status, data)
+		return nil, classifyStatus(status, header.Get("Retry-After"), data)
 	}
 	// A platform that ignores the non-stream request answers with SSE anyway, so
 	// detect a frame stream and accumulate it instead of failing on JSON parse.
@@ -290,12 +311,12 @@ func (a *Adapter) Models(ctx context.Context, cred upstream.Credential) ([]strin
 	h := a.headers(cookies, sess)
 	delete(h, "Accept")
 	h["Accept"] = "application/json"
-	status, data, err := a.doJSONGet(ctx, a.Recipe.ModelsPath, h)
+	status, header, data, err := a.doJSONGet(ctx, a.Recipe.ModelsPath, h)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, classifyStatus(status, data)
+		return nil, classifyStatus(status, header.Get("Retry-After"), data)
 	}
 	var doc struct {
 		Data []struct {
@@ -316,12 +337,12 @@ func (a *Adapter) Models(ctx context.Context, cred upstream.Credential) ([]strin
 //
 // 401/403 from a web platform means the cookie is dead, which is retryable on
 // another account but not on the same one.
-func classifyStatus(status int, body []byte) error {
+func classifyStatus(status int, retryAfter string, body []byte) error {
 	snippet := strings.TrimSpace(string(body))
 	if len(snippet) > 400 {
 		snippet = snippet[:400]
 	}
-	err := &upstream.UpstreamError{Status: status, Body: snippet}
+	err := upstream.NewStatusError(status, retryAfter, []byte(snippet))
 	if status == 401 || status == 403 {
 		return fmt.Errorf("%w: %w", session.ErrExpired, err)
 	}
@@ -347,11 +368,11 @@ func looksLikeSSE(data []byte) bool {
 }
 
 // do sends a request through the shared doer.
-func (a *Adapter) do(ctx context.Context, method, path string, headers map[string]string, body []byte) (int, io.ReadCloser, error) {
+func (a *Adapter) do(ctx context.Context, method, path string, headers map[string]string, body []byte) (int, fhttp.Header, io.ReadCloser, error) {
 	url := a.BaseURL + path
 	req, err := fhttp.NewRequestWithContext(ctx, method, url, strings.NewReader(string(body)))
 	if err != nil {
-		return 0, nil, &upstream.UpstreamError{Err: err}
+		return 0, nil, nil, &upstream.UpstreamError{Err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -359,35 +380,35 @@ func (a *Adapter) do(ctx context.Context, method, path string, headers map[strin
 	}
 	resp, err := a.Doer.Do(req)
 	if err != nil {
-		return 0, nil, &upstream.UpstreamError{Err: err}
+		return 0, nil, nil, &upstream.UpstreamError{Err: err}
 	}
-	return resp.StatusCode, resp.Body, nil
+	return resp.StatusCode, resp.Header, resp.Body, nil
 }
 
-func (a *Adapter) doJSON(ctx context.Context, headers map[string]string, body []byte) (int, []byte, error) {
-	status, rc, err := a.do(ctx, "POST", a.Recipe.ChatPath, headers, body)
+func (a *Adapter) doJSON(ctx context.Context, headers map[string]string, body []byte) (int, fhttp.Header, []byte, error) {
+	status, header, rc, err := a.do(ctx, "POST", a.Recipe.ChatPath, headers, body)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	data, err := upstream.ReadLimited(rc, upstream.MaxResponseBody)
 	if err != nil {
-		return status, nil, &upstream.UpstreamError{Status: status, Err: err}
+		return status, header, nil, &upstream.UpstreamError{Status: status, Err: err}
 	}
-	return status, data, nil
+	return status, header, data, nil
 }
 
-func (a *Adapter) doJSONGet(ctx context.Context, path string, headers map[string]string) (int, []byte, error) {
-	status, rc, err := a.do(ctx, "GET", path, headers, nil)
+func (a *Adapter) doJSONGet(ctx context.Context, path string, headers map[string]string) (int, fhttp.Header, []byte, error) {
+	status, header, rc, err := a.do(ctx, "GET", path, headers, nil)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	data, err := upstream.ReadLimited(rc, upstream.MaxResponseBody)
 	if err != nil {
-		return status, nil, &upstream.UpstreamError{Status: status, Err: err}
+		return status, header, nil, &upstream.UpstreamError{Status: status, Err: err}
 	}
-	return status, data, nil
+	return status, header, data, nil
 }
 
 // Probe checks whether the saved login still works by requesting CheckURL.
@@ -416,7 +437,8 @@ func (a *Adapter) Probe(ctx context.Context, cred upstream.Credential) error {
 			path = "/"
 		}
 	}
-	client := &timeoutDoer{Doer: a.Doer, Timeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := fhttp.NewRequestWithContext(ctx, "GET", a.BaseURL+path, nil)
 	if err != nil {
 		return err
@@ -424,7 +446,7 @@ func (a *Adapter) Probe(ctx context.Context, cred upstream.Credential) error {
 	for k, v := range h {
 		req.Header.Set(k, v)
 	}
-	resp, err := client.Do(req)
+	resp, err := a.Doer.Do(req)
 	if err != nil {
 		return &upstream.UpstreamError{Err: err}
 	}
@@ -436,28 +458,4 @@ func (a *Adapter) Probe(ctx context.Context, cred upstream.Credential) error {
 		return &upstream.UpstreamError{Status: resp.StatusCode}
 	}
 	return nil
-}
-
-// timeoutDoer caps a one-off probe without touching the shared client's timeout.
-type timeoutDoer struct {
-	Doer    upstream.HTTPDoer
-	Timeout time.Duration
-}
-
-func (t *timeoutDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
-	type result struct {
-		resp *fhttp.Response
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		resp, err := t.Doer.Do(req)
-		ch <- result{resp, err}
-	}()
-	select {
-	case r := <-ch:
-		return r.resp, r.err
-	case <-time.After(t.Timeout):
-		return nil, fmt.Errorf("web: probe timed out after %s", t.Timeout)
-	}
 }

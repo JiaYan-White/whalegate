@@ -13,11 +13,17 @@ import (
 // conversion buffers consecutive items of the same role into one message.
 func EncodeRequest(r *ir.Request, model string) (*Request, error) {
 	out := &Request{
-		Model:       model,
-		Temperature: r.Temperature,
-		TopP:        r.TopP,
-		Stream:      r.Stream,
+		Model:         model,
+		Temperature:   r.Temperature,
+		TopP:          r.TopP,
+		TopK:          r.TopK,
+		StopSequences: r.StopSequences,
+		Stream:        r.Stream,
 	}
+	if r.Reasoning != nil && r.Reasoning.BudgetTokens != nil && *r.Reasoning.BudgetTokens > 0 {
+		out.Thinking = &Thinking{Type: "enabled", BudgetTokens: *r.Reasoning.BudgetTokens}
+	}
+	out.ToolChoice = encodeToolChoice(r.ToolChoice, r.ParallelToolCalls)
 	if r.MaxOutputTokens != nil {
 		out.MaxTokens = *r.MaxOutputTokens
 	} else {
@@ -42,6 +48,35 @@ func EncodeRequest(r *ir.Request, model string) (*Request, error) {
 	msgs := buildMessages(r.Input)
 	out.Messages = msgs
 	return out, nil
+}
+
+// encodeToolChoice renders the canonical choice in Anthropic's vocabulary.
+//
+// Parallel suppression is carried inside tool_choice, so requesting it without
+// any choice means "auto with parallel disabled" rather than being dropped.
+func encodeToolChoice(tc *ir.ToolChoice, parallel *bool) *ToolChoice {
+	var out *ToolChoice
+	if tc != nil {
+		switch tc.Mode {
+		case ir.ToolChoiceAuto:
+			out = &ToolChoice{Type: "auto"}
+		case ir.ToolChoiceRequired:
+			out = &ToolChoice{Type: "any"}
+		case ir.ToolChoiceNone:
+			out = &ToolChoice{Type: "none"}
+		case ir.ToolChoiceFunction:
+			if tc.Name != "" {
+				out = &ToolChoice{Type: "tool", Name: tc.Name}
+			}
+		}
+	}
+	if parallel != nil && !*parallel {
+		if out == nil {
+			out = &ToolChoice{Type: "auto"}
+		}
+		out.DisableParallelToolUse = true
+	}
+	return out
 }
 
 // buildMessages groups IR items into Anthropic messages.

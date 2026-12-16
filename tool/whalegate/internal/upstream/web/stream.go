@@ -20,32 +20,53 @@ import (
 // separate chats still run in parallel.
 type conversationLocks struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*conversationLock
+}
+
+// conversationLock is one conversation's mutex plus a reference count.
+//
+// The count is what makes deletion safe: a waiter has already obtained the
+// mutex from the map and is about to block on it, so the entry must outlive the
+// current holder's unlock. Deleting on the first release lets a third arrival
+// create a second mutex for the same key and run concurrently with the waiter.
+type conversationLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func newConversationLocks() *conversationLocks {
-	return &conversationLocks{locks: map[string]*sync.Mutex{}}
+	return &conversationLocks{locks: map[string]*conversationLock{}}
 }
 
-// acquire returns the lock for a conversation, creating it on first use.
-func (c *conversationLocks) acquire(key string) *sync.Mutex {
+// lock serializes one turn on key and returns the matching unlock function.
+// The unlock must be called after the caller's critical section, never before.
+func (c *conversationLocks) lock(key string) func() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	m, ok := c.locks[key]
+	l, ok := c.locks[key]
 	if !ok {
-		m = &sync.Mutex{}
-		c.locks[key] = m
+		l = &conversationLock{}
+		c.locks[key] = l
 	}
-	return m
+	l.refs++
+	c.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		c.release(key, l)
+	}
 }
 
-// release drops a conversation lock once no one is waiting on it, so a long-lived
-// gateway does not accumulate one mutex per chat ever seen.
-func (c *conversationLocks) release(key string, m *sync.Mutex) {
+// release drops a conversation lock once no caller holds or awaits it, so a
+// long-lived gateway does not accumulate one mutex per chat ever seen.
+func (c *conversationLocks) release(key string, l *conversationLock) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cur, ok := c.locks[key]; ok && cur == m {
-		delete(c.locks, key)
+	l.refs--
+	if l.refs == 0 {
+		if cur, ok := c.locks[key]; ok && cur == l {
+			delete(c.locks, key)
+		}
 	}
 }
 

@@ -1,208 +1,312 @@
 # 鲸门 Whalegate
 
 一个跑在本机的多平台大模型网关。客户端只需要认一个本地地址，实际请求由它转给
-很多个上游平台（免费额度、官方 API 都有），每个平台有自己的 key 和自己的 URL
-命名空间，互不共享。
+多个上游平台（官方 API、兼容 API、网页会话都有），每个平台有自己的凭据和自己的
+URL 命名空间，互不共享。
 
 一句话：**一个进程，多个平台，各用各的 key。**
 
 ```
-客户端（Codex / DSH / Claude Code / 任意 OpenAI 兼容 SDK）
+客户端（Codex / Claude Code / DSH / 任意 OpenAI 兼容 SDK）
         │
-        │  base_url = http://127.0.0.1:8787/p/<平台名>/v1
-        │  api_key  = 该平台自己的本地 key
+        │  单平台：base_url = http://127.0.0.1:8787/p/<平台名>/v1
+        │  聚合：  base_url = http://127.0.0.1:8787/auto/v1
+        │  api_key  = 该平台（或 auto）自己的本地 key
         ▼
    whalegate（本机 8787）
         ├─ /p/kilo/v1/...        → api.kilo.ai
         ├─ /p/nvidia/v1/...      → integrate.api.nvidia.com
-        ├─ /p/ark/v1/...         → ark.cn-beijing.volces.com
+        ├─ /p/workbuddy/v1/...   → WorkBuddy（OAuth 账号授权 + 直连对话）
+        ├─ /auto/v1/...          → 按模型挑健康平台，首个事件前可跨平台切换
         └─ ...
 ```
 
-## 现在这个目录里有什么
+## 特性
 
-树是从别的地方整体搬过来的，所以最外层多套了一层：
+- **三种客户端协议，一个内核**：OpenAI Responses（Codex）、Anthropic Messages
+  （Claude Code、DSH）、OpenAI Chat Completions（各类 SDK）。
+- **五类上游**：OpenAI Responses、OpenAI Chat、Anthropic Messages、recipe 驱动的
+  网页会话、WorkBuddy 专用适配器（OAuth 直连 + ACP 兜底）。
+- **平台隔离**：平台 key、本地 key、并发、限流、健康冷却都按平台独立计算。
+- **聚合路由**：`/auto/v1` 按模型挑选健康平台；流式请求在首个事件前失败会自动
+  换下一个平台。
+- **网页登录态**：控制台拉起真浏览器完成登录，cookie 或 OAuth 令牌加密存入本机
+  vault；客户端永远拿不到上游凭据。
+- **控制台**：平台状态、登录管理、模型发现、请求日志、用量统计、本地 key 签发，
+  全部在同一个本机页面完成。
 
-| 路径 | 内容 |
-| --- | --- |
-| `tool/whalegate/` | **项目本体**（Go 源码、配置、脚本），日常都在这里干活 |
-| `tool/whalegate/_codexhome/` | Codex 的临时 HOME，里面是 12-11 那批探测会话的 rollout 日志 |
-| `tool/.gopath/` | Go 的模块缓存和编译缓存（离线构建全靠它，别删） |
-| `tool/acl-recovery/` | 一次 Windows ACL 修复工具留下的 JSONL 报告 |
-| `toolx/probe_toolx.exe` | 单独编译出来的探测小工具 |
-| `.dev-sessions/` | 开发实例的会话目录（DPAPI 加密的上游凭据 + `tokens.json`），**不能入库** |
-| `whalegate-release/` | 发行版：`whalegate.exe`（v0.1.2，15 MB）+ 精简配置 |
+## 快速开始
 
-> 注意：`scripts/env.sh` 里原来写死了旧路径 `D:\beq\document\tool\.gopath`，
-> 搬家后 Go 找不到模块缓存，`go build` 会去联网下载然后超时失败。
-> 现在已经改成按脚本自身位置推导，跟着目录走，改哪儿都不怕。
-
-## 它到底能干什么
-
-### 三种客户端协议，进同一个内核
-
-| 入口 | 谁在用 |
-| --- | --- |
-| `POST /p/<平台>/v1/responses` | Codex、ChatGPT 系 |
-| `POST /p/<平台>/v1/messages` | DSH、Claude Code |
-| `POST /p/<平台>/v1/chat/completions` | 各类 OpenAI 兼容 SDK |
-| `GET /p/<平台>/v1/models` | 列模型 |
-| `GET /healthz` | 探活 |
-
-内核是 `internal/ir`：按 **Responses items** 建模，不是按 chat messages。
-原因是 Responses 是 chat 的超集——它带 reasoning 条目、加密推理块、`custom`
-工具调用（shell / apply_patch），chat 形状的 IR 会把这些默默丢掉。所以 chat 和
-Anthropic 都只是薄薄一层适配器。
-
-### 平台类型
-
-- `openai_responses` —— 官方或任何实现了 `/v1/responses` 的中转
-- `openai_chat` —— 标准 chat completions，`auth` 可选 `bearer` / `x-api-key` / `none`
-- `anthropic` —— Messages API
-- 其余一律当**网页会话**平台（`doubao_web`、`workbuddy`），由 recipe 驱动
-
-### 网页会话（B 类）
-
-这类平台没有公开 API，只能走网页前端。这些端点私有、无文档、随时会变，所以
-适配器是**数据驱动**的：URL、请求头、请求体全在 recipe 里（YAML），平台改版
-只是改配置，不用重新编译。
-
-- 登录助手开一个真浏览器，登录完了把 cookie 抓下来
-- cookie 用 **Windows DPAPI** 按当前用户加密后落盘，换个机器或换个用户就是废纸
-  （因为这些 cookie 就是账号本身，泄露等于泄露登录）
-- 缺失必需 cookie 时，直接报「没登录」，而不是等请求 401
-
-`internal/upstream/web/recipe.go` 里目前内置了 `doubao_web` 和 `workbuddy` 两套。
-
-### 其它实现细节
-
-- **TLS 指纹**：走 `bogdanfinn/tls-client`，用 `profile: chrome_133` 伪装成 Chrome
-- **账号池**：一个平台可挂多个上游 key，`strategy: round_robin` 或 `failover`
-- **限流**：`max_concurrent_streams` 信号量 + `max_body_bytes`（默认 32 MiB）
-- **内存**：`GOMEMLIMIT` 默认压到 220 MiB，长期挂着不涨
-- **端口占用**：窗口模式会自动换端口；服务模式按配置报错
-- **管理台 API**：`/api/state`、`/api/logs`、`/api/requests`、`/api/keys`、
-  `/api/tokens`、`/api/login`、`/api/logout`、`/api/test`，只对 loopback Host
-  应答，不用平台 key 认证
-
-## 控制台
-
-打开网关地址就是控制台（窗口模式自带 WebView2，`-headless` 时用
-`http://127.0.0.1:8787/`）。八个页面，对应八件日常要做的事：
-
-| 页面 | 干什么 |
-| --- | --- |
-| 总览 | 可用平台/模型数、网关卡地址、运行时长、会话存储方式；请求统计卡按最近 500 条请求在前端聚合（总请求、成功/失败、成功率、平均与 P95 耗时、tokens、最活跃平台与最常用模型 Top 3） |
-| 平台 | 一行一个平台/渠道的表格：类型、状态、模型数、凭据来源、延迟。勾选后可批量测试、批量复制接入地址、批量删除本机 key；「测试全部可用平台」串行跑完每个平台 |
-| 模型 | 按模型名聚合，一个模型一行，渠道以 chip 列出。单渠道直接「去试聊」，多渠道点 chip 带着该平台进试聊；整表可复制全部模型名 |
-| 试聊 | 选平台+模型直接发一句话，走的是真实网关路径（`/p/<平台>/v1/chat/completions`），和外部客户端完全一样；回复里带耗时与 token 用量 |
-| 接入 | 六步向导：上游清单 → 填 key → 取模型 → 本地 key → 客户端配置 → 验证 |
-| 怎么用 | Base URL 与本地 key 的说明页，按平台给出可直接粘贴的客户端配置 |
-| 令牌 | 本地 key 的签发、复制、删除。config.yaml 里的静态 key 标记为「来自 config.yaml」且不可删；新签发的明文只在当次显示，点「我已保存」即清空 |
-| 日志 | 请求级日志（时间/平台/模型/状态/耗时/tokens/账户/说明，可筛选、复制、清空）+ 服务日志 |
-
-两条贯穿全局的约定：
-
-- **凭证边界只有一句**：上游 key 只留在网关里，客户端只拿本地 key。
-- 页面每 1–4 秒轮询 `/api/state` 重绘，所以每个视图的数据都存在模块状态里、
-  不留在 DOM，否则一刷新就丢；表格重绘前会比对新旧签名，签名没变就不重绘，
-  以免抢走正在打字的焦点和滚动位置。
-
-## 怎么跑
+需要 Go 1.27+。Windows 上额外支持 WebView2 窗口；其它平台用 `-headless`。
 
 ```bash
 cd tool/whalegate
-source scripts/env.sh        # 必须先做：go 路径 + 模块缓存 + 国内代理
 
-go build ./...               # 编译
-go test ./...                # 测试
+go build ./...
+go test ./...
+
+cp config.example.yaml config.yaml
+# 编辑 config.yaml：至少启用一个平台，并把上游 key 放进环境变量
 go run ./cmd/gateway -headless -config config.yaml
 ```
 
-启动方式（同一个二进制）：
+打开 `http://127.0.0.1:8787/` 就是控制台。
+
+`scripts/env.sh` 只是 Git Bash / WSL 的可选辅助脚本，用来在 `go` 不在 PATH 时
+找一个 Go 安装，或把模块缓存放进仓库（`WHALEGATE_LOCAL_GOPATH=1`）。普通安装
+不需要它。
+
+### 启动方式（同一个二进制）
 
 | 命令 | 行为 |
 | --- | --- |
-| `whalegate.exe` | 开 WebView2 窗口（双击就是这个） |
+| `whalegate.exe` | 打开 WebView2 窗口（双击就是这个） |
 | `whalegate.exe -headless` | 纯控制台，给终端或服务用 |
 | `whalegate.exe -config x.yaml` | 任何 flag 都隐含 headless |
 | `whalegate.exe -open` | 不开窗口，用默认浏览器打开控制台 |
 | `whalegate.exe -version` | 打印版本 |
 
-控制台默认在 `http://127.0.0.1:8787/`，窗口标题「鲸门 Whalegate」，980×680。
+控制台默认在 `http://127.0.0.1:8787/`，窗口标题「鲸门 Whalegate」，默认
+1180×760；窗口按系统 DPI 缩放并自动收进屏幕工作区。
+
+## 客户端配置
+
+单平台（示例：Kilo）：
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8787/p/kilo/v1
+export OPENAI_API_KEY=sk-local-kilo
+```
+
+聚合路由：
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8787/auto/v1
+export OPENAI_API_KEY=sk-local-auto
+```
+
+Codex 走 Responses，Claude Code / DSH 走 Anthropic Messages，其余 SDK 用 Chat
+Completions；三者可以指向同一个平台名，网关负责在协议之间转换。
+
+## 平台类型
+
+| `type` | 用途 |
+| --- | --- |
+| `openai_responses` | 官方或任何实现 `/v1/responses` 的中转 |
+| `openai_chat` | 标准 Chat Completions；`auth` 可选 `bearer` / `x-api-key` / `none` |
+| `anthropic` | Anthropic Messages API |
+| `doubao_web` | 豆包网页会话（recipe，尚未在活站验证） |
+| `workbuddy` | WorkBuddy 专用适配器：OAuth 授权 + 直连 Chat Completions，保留 ACP 兜底 |
+
+`base_url` 末尾写不写 `/v1` 都可以：适配器会避免拼成 `/v1/v1`。
+
+### 网页会话与登录
+
+这类平台没有公开 API，只能走网页前端。控制台点「登录」会拉起真浏览器；完成
+登录后回到控制台保存 cookie。cookie 用 Windows DPAPI 按当前用户加密后落盘，
+换机器或换用户都无法解密。非 Windows 构建使用明确标注的明文 fallback，只适合
+开发或 CI。WorkBuddy 是例外：默认走 OAuth 账号授权，令牌同样加密保存，详见下一节。
+
+- 缺失登录态时返回 `401 login_required`，而不是等上游 401。
+- 登录过期返回 `401 login_expired`。
+- 控制台的「测试」会先做一次轻量探测，再发真实请求。
+- 上游凭据只留在网关进程内，控制台页面和客户端都拿不到。
+
+> 网页会话的使用受各平台服务条款约束。本项目不提供账号、不绕过登录、不破解
+> 付费限制；用户使用自己已经合法获得的登录态，并自行承担风险。
+
+### WorkBuddy
+
+WorkBuddy 默认使用官方客户端的 OAuth 设备授权，然后直连 Chat Completions：
+
+1. `POST {base}/v2/plugin/auth/state?platform=CLI` 取 `state` 和 `authUrl`；
+2. 用系统默认浏览器打开 `authUrl`，轮询 `GET .../auth/token?state=...`；
+3. 授权成功后拿到 access/refresh token，加密写入本机 vault，过期前自动刷新；
+4. 对话请求发往 `POST {base}/v2/chat/completions`，按标准 OpenAI Chat 请求与
+   SSE 流式响应处理，并带上官方桌面客户端的归属头和会话 ID。
+
+默认使用国际站 `https://www.workbuddy.ai`（Origin/Referer 同源）；大陆账号用
+`X-Whalegate-Realm: cn` 切换到 `https://copilot.tencent.com`（Origin/Referer
+为 `https://www.codebuddy.cn`）。登录是用户在自己的浏览器里授权自己的账号，
+本项目不附带任何 key，也不绕过登录或付费限制。
+
+旧的 cookie + ACP（Agent Client Protocol）over SSE 路径仍保留：vault 里没有
+OAuth token 时自动使用；账号只有 cookie 时也能继续工作。ACP 流程是创建会话后，
+向 `<endpoint>/acp/bootstrap` POST JSON-RPC 批，再从 SSE 读取
+`agent_message_chunk`、`agent_thought_chunk`、`usage_update`。
+
+平台配置：
+
+```yaml
+base_url: https://www.workbuddy.ai
+headers:
+  X-Whalegate-Login: oauth      # oauth（默认）| browser
+  X-Whalegate-Chat: direct      # direct（默认）| acp
+  X-Whalegate-Realm: global     # global（默认）| cn
+  X-Whalegate-Chat-Base: ""     # 可选，覆盖 OAuth/对话源站
+  X-Whalegate-Model: ""         # 可选，固定默认模型；留空用上游的 auto
+  X-Whalegate-Project-Id: ""    # 仅 ACP 兜底时用于团队空间归档
+```
+
+`models` 不要写死。WorkBuddy 的模型目录随账号和站点变化，适配器会在登录成功
+后、以及每次服务启动时从
+`/console/enterprises/{enterpriseId|personal}/models` 读取真实清单；控制台的
+「刷新模型」也会重新拉取。`GET /p/workbuddy/v1/models` 在 `models` 留空时直接
+返回上游当前可用模型。
+
+这些 `X-Whalegate-*` 键是本地配置，不会发送给上游。`base_url` 为空时按 Realm
+选择官网源站（global → `www.workbuddy.ai`，cn → `www.workbuddy.cn`）。适配器在
+`internal/upstream/workbuddy`，刷新令牌时会轮换 refresh token，所以刷新用互斥锁
+串行化；上游返回 12153 表示登录链失效，控制台会提示重新授权。切换 Realm 后旧
+站点的 token 不会继续使用，控制台会重新要求授权。
+
+限制：直连模式按标准 Chat Completions 转发 tools，上游返回的
+`reasoning_content` 会转成推理增量；是否接受 tools 取决于账号和模型。ACP 模式
+由 WorkBuddy 自己运行工具，不转发客户端 tools，多轮上下文会被压成一条 prompt。
+OAuth/直连与 ACP 两条路径都按公开客户端协议实现并用 mock 服务覆盖，尚未在真实
+账号上做端到端验证；平台改版也可能让协议失效。
+
+## 聚合路由 auto
+
+在 `config.yaml` 里打开 `auto.enabled: true` 并配置 `auto.keys` 后，网关多出
+`http://127.0.0.1:8787/auto/v1`：
+
+- 请求里写模型名，auto 从声明了该模型（或 `models` 留空透传）的平台里挑选；
+  `model` 写 `"auto"` 或留空时取第一个可用平台的第一个模型；
+- 优先健康平台，`strategy` 支持 `failover` 和 `round_robin`；
+- 流式请求在第一个 SSE 事件前失败会自动换平台；已经输出后再出错只能以 SSE
+  错误事件结束；
+- auto 有自己的本地 key：平台 key 打不开 `/auto/v1`，auto 令牌也打不开单平台
+  路由（全局令牌两者都可用）。
 
 ## 配置
 
-- `config.example.yaml` —— 只有两个官方平台的干净示例，适合入门
-- `config.yaml` —— 实际在用的那份，挂了 11 个平台（kilo / pollinations /
-  nvidia / nvidia-chat / ark / ark-responses / cf / openrouter / qianfan /
-  modelscope / workbuddy，智谱那段被注释掉了）
-- `whalegate-release/config.yaml` —— 发行版精简配置，4 个平台
+- `config.example.yaml`：干净模板，适合入门。
+- `config.yaml`：你自己的本地配置，不要提交到公开仓库（`.gitignore` 已排除）。
 
-网页会话（B 类）不用填 `base_url`，也不用填真 key：`type` 就是
-`internal/upstream/web` 里的 recipe 名，在控制台点「登录」拉起真浏览器抓 cookie，
-存进 DPAPI vault。加一套网页平台只需要加一个 recipe，不用改 config 的校验逻辑。
+上游真 key 走环境变量，配置文件不落明文：
 
-上游真 key 一律走环境变量 `${...}`，配置文件里不落明文：
-
-```bash
-export NVIDIA_API_KEY=...
-export ARK_API_KEY=...
-export OPENROUTER_API_KEY=...
-export CF_ACCOUNT_ID=...      # Cloudflare 的 account_id 拼在 base_url 里
-export CF_API_TOKEN=...
-export QIANFAN_API_KEY=...
-export MODELSCOPE_API_KEY=...
+```yaml
+platforms:
+  - name: nvidia
+    type: openai_responses
+    base_url: https://integrate.api.nvidia.com/v1
+    profile: chrome_133
+    timeout: 300s
+    keys: [sk-local-nvidia]
+    accounts:
+      - label: main
+        api_key: ${NVIDIA_API_KEY}
+    models:
+      - moonshotai/kimi-k3.1-pro
 ```
 
-没配环境变量的平台会被标记成 disabled，但依然在列表里可见——不会静默消失。
+没配环境变量的平台会被标记成 disabled，但仍在列表中可见。
 
-## 已知状态
+### 平台级保护
 
-- `go build ./...` ✅ 通过
-- `go test ./...` ✅ 全绿（config / desktop / gateway / launcher / protocol×2 /
-  session / upstream/web 都有测试，`ir`、`upstream`、`webui`、`cmd` 无测试）
-- 仓库是 git 了（从 `bf96b46 baseline` 起），日常每步改动单独一笔
-- 发行版 `whalegate-release/whalegate.exe` 是 v0.1.2（12-15 重编），与当前源码
-  同步；`make release` 现在输出到这个位置（原来输出到 `tool/whalegate-release/`，
-  于是机器上同时存在两份 exe，看不出来谁新）
-- **网页会话只到「能登录」，没到「能对话」**：
-  - `doubao_web`：recipe 是按旧的页面结构写的，`/api/conversation/chat` 这类
-    路径**没有在活站上验证过**，接之前先核对。
-  - `workbuddy`：产品在 `www.workbuddy.cn/app`（`workbuddy.qq.com` 已 302 到营销
-    页）。它的对话是 **ACP over SSE**——先 `POST /im/api/buddy/session/acp-credential`
-    换凭据，再对 `<endpoint>/acp` 开流，要带 `Acp-Connection-Id` /
-    `Authorization` / `Last-Event-ID`，回合用 `/acp/bootstrap` 引导，历史在
-    `/api/session/messages`。recipe 的「单次 JSON POST 拿一段回复」表达不了这个
-    协议，所以它的 recipe 标了 `unimplemented`：请求会立刻返回一句人话错误，而不是
-    发一个必然 404 的请求。登录那一半是好的，抓到的 cookie 正是将来写 ACP 适配器
-    要用的东西。
-- `config.yaml` 里的域名有些看着不对劲（`open.DeepSeek.cn`、`api.kilo.ai`），
-  像是做脱敏处理时替换过，接真上游前得逐条核对
+```yaml
+platforms:
+  - name: kilo
+    max_concurrent_streams: 2
+    max_concurrent_requests: 8
+    rpm: 40
+    first_byte_timeout: 60s
+```
 
-## 目录速查
+- 名额满或触发 rpm 时返回 `429 + Retry-After`，不排队；auto 会换平台。
+- 首字节超时默认 60s，超时后取消上游连接并视为可重试错误。
+- 健康冷却优先遵从上游 `Retry-After`，冷却中的平台在 auto 排序里靠后。
+- 用量按天累计到 `<session_dir>/usage.json`，保留 120 天。
+
+## 控制台
+
+打开网关地址就是控制台（窗口模式自带 WebView2，headless 时用浏览器）：
+
+| 页面 | 内容 |
+| --- | --- |
+| 开始使用 | 平台状态、客户端配置生成、真实请求测试 |
+| 平台与账号 | 接入地址、凭据来源、账号池、本地 key、模型、限制、健康状态、网页登录 |
+| 运行监控 | 最近请求、持久化用量、服务日志 |
+| 设置与令牌 | 本地 key 签发/复制/删除、运行信息、全局并发、聚合路由状态 |
+
+三条约定：
+
+- **凭证边界**：上游 key 只留在网关里，客户端只拿本地 key。
+- **本地 key 可选**：平台没有配置 key、也没有签发过令牌时，本机程序可以匿名
+  使用；一旦存在该平台的令牌或全局令牌，就必须出示。
+- 页面每 4 秒轮询 `/api/state`，只重绘签名变化的区域；新签发的令牌明文只在
+  创建响应里出现一次。
+
+安全边界：
+
+- 控制台只接受 loopback Host 和 loopback 对端地址，即使 `listen` 改成
+  `0.0.0.0` 给手机用，控制台仍只在本机可达。
+- 写操作要求 `X-Whalegate: 1` 头，防止跨站触发。
+- 控制台不使用平台 key 认证。
+- 会话目录里 `tokens.json` 是按设计保存明文的本地令牌（权限 0600）；上游 key
+  和 cookie 则加密存放。
+
+## 实现细节
+
+- **IR**：`internal/ir` 按 Responses items 建模，而不是 chat messages。Responses
+  是 chat 的超集，带 reasoning、加密推理块和 custom tool call；chat 形状会丢掉
+  这些信息，所以 chat 和 Anthropic 都只是薄适配器。
+- **TLS 指纹**：`bogdanfinn/tls-client`，默认 `chrome_133`。
+- **账号池**：一个平台可挂多个上游 key；`round_robin` / `failover`，`weight`
+  控制轮询比例。
+- **并发**：全局流式与非流式分开计数，另有 `max_body_bytes`（默认 32 MiB）和
+  每平台上限。
+- **内存**：默认设置 `GOMEMLIMIT=220MiB`，长期挂机不涨。
+- **端口占用**：窗口模式自动换端口；服务模式按配置报错。
+
+## 开发
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+gofmt -l ./cmd ./internal
+```
+
+`make check` 等价于 build + vet + test。`make release` 生成带版本号的发行二进制
+到 `../../whalegate-release/`（可用 `RELEASE_DIR` 覆盖）。
+
+CI 在仓库根的 `.github/workflows/ci.yml`：Linux 和 Windows 各跑一遍
+build/vet/test，Linux 额外跑 `-race`。源码里没有平台专属的 `syscall` 泄漏到
+跨平台文件，`GOOS=linux go build ./...` 可用。
+
+## 目录
 
 ```
 tool/whalegate/
 ├── cmd/gateway/         入口：flag 解析、窗口/控制台两种启动、失败兜底
 ├── internal/
-│   ├── config/          YAML 读取与校验（唯一真相来源，运行期不回写）
+│   ├── config/          YAML 读取与校验
 │   ├── ir/              协议中立的内核表示
-│   ├── protocol/
-│   │   ├── responses/   Responses 编解码（含流式）
-│   │   ├── chat/        Chat Completions 编解码
-│   │   └── anthropic/   Messages 编解码
-│   ├── gateway/         路由 /p/<平台>/、鉴权、限流、管理台 API
-│   │                    同目录还有 reqlog.go（请求日志）、tokens.go（本地 key 存储）、
-│   │                    webroute.go（控制台挂载与会话目录探测）
-│   ├── upstream/        三种 API 适配器 + 账号池 + HTTP doer
-│   │   └── web/         网页会话适配器 + recipe 注册表
-│   ├── session/         DPAPI 加密的 cookie 保险箱
+│   ├── protocol/        Responses / Chat / Anthropic 编解码
+│   ├── gateway/         路由、鉴权、限流、auto、控制台 API、用量统计
+│   ├── upstream/        API 适配器、账号池、HTTP doer
+│   │   ├── web/         recipe 驱动的网页会话
+│   │   └── workbuddy/   WorkBuddy OAuth 直连 + ACP over SSE 适配器
+│   ├── session/         DPAPI 加密的 cookie / key 保险箱
 │   ├── launcher/        拉起浏览器、CDP 抓登录态
 │   ├── desktop/         WebView2 原生窗口
-│   ├── webui/           内嵌的控制台页面（index.html）
-│   └── logbuf/          环形日志缓冲，给 /api/logs 用
-├── scripts/env.sh       Go 环境（已修好，跟着目录走）
-├── config.yaml          在用的配置
-└── config.example.yaml  示例配置
+│   ├── webui/           内嵌控制台页面
+│   └── logbuf/          环形日志缓冲
+├── scripts/env.sh       可选的 shell 环境辅助
+├── config.example.yaml  配置模板
+└── Makefile             可选快捷命令
 ```
+
+## 已知状态与限制
+
+- `go build ./...`、`go vet ./...`、`go test ./...` 通过。
+- Windows 是主要目标：WebView2 窗口和 DPAPI 加密只在 Windows 可用；其它平台
+  以 headless 模式运行，登录态使用不安全的明文 fallback。
+- `doubao_web` 的 recipe 尚未在活站验证，接入前请先核对。
+- WorkBuddy 的 OAuth 直连与 ACP 兜底均已实现并用 mock 服务覆盖，但真实账号可能
+  因账号类型、项目权限或平台改版而不同；协议参考了 `ithtelab/workbuddy-manager`
+  的公开实现（MIT），未复用其服务端代码。
+- 本项目的网页会话能力依赖各平台前端，平台改版会导致失效；这类问题通常通过
+  更新 recipe 或适配器解决。

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,5 +128,74 @@ func TestDomainFiltering(t *testing.T) {
 		if got := domainMatches(c.cookieDomain, c.want); got != c.ok {
 			t.Errorf("domainMatches(%q,%v) = %v, want %v", c.cookieDomain, c.want, got, c.ok)
 		}
+	}
+}
+
+// TestManualCaptureSignal is the workbuddy-shaped case: the recipe has no
+// CheckURL, so the console's "完成登录" button is the only completion signal.
+// The browser must be captured and closed without waiting for the timeout.
+func TestManualCaptureSignal(t *testing.T) {
+	if _, err := Pick(); err != nil {
+		t.Skip("no Chromium-based browser installed:", err)
+	}
+
+	var once sync.Once
+	pageHit := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{
+			Name: "sessionid", Value: "manual-capture", Path: "/", HttpOnly: true,
+		})
+		once.Do(func() { close(pageHit) })
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body>signed in</body></html>`))
+	}))
+	defer srv.Close()
+
+	host := srv.URL[len("http://"):]
+	i := 0
+	for ; i < len(host); i++ {
+		if host[i] == ':' {
+			break
+		}
+	}
+	domain := host[:i]
+
+	vault, err := session.OpenVault(t.TempDir(), session.NewSealer())
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+
+	// Close the capture signal only after the page has actually been served, so
+	// the browser has received Set-Cookie before the launcher reads the jar.
+	capture := make(chan struct{})
+	go func() {
+		<-pageHit
+		time.Sleep(300 * time.Millisecond)
+		close(capture)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res, err := Do(ctx, vault, LoginRequest{
+		Platform: "manual",
+		Label:    "test",
+		StartURL: srv.URL,
+		Domains:  []string{domain},
+		Capture:  capture,
+		Timeout:  30 * time.Second,
+		OnStatus: func(s string) { t.Log("status:", s) },
+	})
+	if err != nil {
+		t.Fatalf("manual capture flow: %v", err)
+	}
+	if res.Cookies < 1 {
+		t.Fatalf("cookies = %d, want >= 1", res.Cookies)
+	}
+	header, _, err := vault.CookieHeader("manual")
+	if err != nil {
+		t.Fatalf("cookie header: %v", err)
+	}
+	if !contains(header, "sessionid=manual-capture") {
+		t.Fatalf("captured jar missing the cookie: %q", header)
 	}
 }

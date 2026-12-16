@@ -12,8 +12,11 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +54,51 @@ type UpstreamError struct {
 	Status int
 	Body   string
 	Err    error
+	// RetryAfter is the parsed Retry-After header, when the upstream sent one.
+	// It lets the pool honour the provider's own cooldown instead of guessing.
+	RetryAfter time.Duration
+}
+
+// ParseRetryAfter parses a Retry-After header value: delta-seconds or an
+// HTTP-date. It returns 0 when the value is absent, malformed or in the past,
+// and caps absurd values at 30 minutes so one hostile header cannot park an
+// account for a day.
+func ParseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.ParseFloat(value, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > 1800 {
+			secs = 1800
+		}
+		d = time.Duration(secs * float64(time.Second))
+	} else if t, err := http.ParseTime(value); err == nil {
+		d = t.Sub(now)
+	} else {
+		return 0
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d > 30*time.Minute {
+		d = 30 * time.Minute
+	}
+	return d
+}
+
+// NewStatusError builds an UpstreamError for a non-2xx response, carrying the
+// provider's Retry-After hint when present.
+func NewStatusError(status int, retryAfter string, body []byte) *UpstreamError {
+	return &UpstreamError{
+		Status:     status,
+		Body:       string(body),
+		RetryAfter: ParseRetryAfter(retryAfter, time.Now()),
+	}
 }
 
 func (e *UpstreamError) Error() string {
@@ -119,16 +167,52 @@ func lookupProfile(name string) profiles.ClientProfile {
 	return profiles.Chrome_133
 }
 
-// doJSON sends one request and returns the status plus raw body. The body is
-// fully read and closed here.
-func doJSON(ctx context.Context, doer HTTPDoer, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
+// Response-size caps for buffered upstream bodies.
+//
+// A provider is remote, possibly compromised, and certainly capable of
+// returning a multi-gigabyte body by accident. An unbounded io.ReadAll here
+// would turn one bad response into process-wide memory pressure, so every
+// buffered read is capped and failing the cap is an explicit error.
+const (
+	// MaxResponseBody bounds JSON documents (completions, model lists).
+	MaxResponseBody = 8 << 20
+	// MaxErrorBody bounds the error text kept for logs and client messages.
+	MaxErrorBody = 64 << 10
+)
+
+// ErrResponseTooLarge reports a body that exceeded its cap.
+var ErrResponseTooLarge = errors.New("upstream: response body too large")
+
+// ReadLimited reads r but fails rather than buffering more than limit bytes.
+// The extra byte is how the overflow is detected without trusting Content-Length.
+func ReadLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: more than %d bytes", ErrResponseTooLarge, limit)
+	}
+	return data, nil
+}
+
+// ReadErrorBody reads at most MaxErrorBody bytes of a non-2xx body. Error text
+// is for humans, never for reconstruction, so truncation is fine here.
+func ReadErrorBody(r io.Reader) []byte {
+	data, _ := io.ReadAll(io.LimitReader(r, MaxErrorBody))
+	return data
+}
+
+// doJSON sends one request and returns the status, response headers and raw
+// body. The body is fully read (up to MaxResponseBody) and closed here.
+func doJSON(ctx context.Context, doer HTTPDoer, method, url string, headers map[string]string, body []byte) (int, fhttp.Header, []byte, error) {
 	var rdr io.Reader
 	if body != nil {
 		rdr = strings.NewReader(string(body))
 	}
 	req, err := fhttp.NewRequestWithContext(ctx, method, url, rdr)
 	if err != nil {
-		return 0, nil, &UpstreamError{Err: err}
+		return 0, nil, nil, &UpstreamError{Err: err}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -138,35 +222,41 @@ func doJSON(ctx context.Context, doer HTTPDoer, method, url string, headers map[
 	}
 	resp, err := doer.Do(req)
 	if err != nil {
-		return 0, nil, &UpstreamError{Err: err}
+		return 0, nil, nil, &UpstreamError{Err: err}
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := ReadLimited(resp.Body, MaxResponseBody)
 	if err != nil {
-		return resp.StatusCode, nil, &UpstreamError{Status: resp.StatusCode, Err: err}
+		return resp.StatusCode, resp.Header, nil, &UpstreamError{Status: resp.StatusCode, Err: err}
 	}
-	return resp.StatusCode, data, nil
+	return resp.StatusCode, resp.Header, data, nil
 }
 
+// joinURL joins an upstream base URL with an API path. OpenAI-style base URLs
+// are written both ways in the wild — with and without a trailing "/v1" — so a
+// base already ending in "/v1" must not produce "/v1/v1/chat/completions".
 func joinURL(base, path string) string {
 	base = strings.TrimRight(base, "/")
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
 	return base + path
 }
 
-// doStream sends a request and hands back the live body for SSE reading. A
-// non-200 status still returns a readable body so the caller can log upstream's
-// error text before closing it.
-func doStream(ctx context.Context, doer HTTPDoer, method, url string, headers map[string]string, body []byte) (int, io.ReadCloser, error) {
+// doStream sends a request and hands back the response headers plus live body
+// for SSE reading. A non-200 status still returns a readable body so the caller
+// can log upstream's error text before closing it.
+func doStream(ctx context.Context, doer HTTPDoer, method, url string, headers map[string]string, body []byte) (int, fhttp.Header, io.ReadCloser, error) {
 	var rdr io.Reader
 	if body != nil {
 		rdr = strings.NewReader(string(body))
 	}
 	req, err := fhttp.NewRequestWithContext(ctx, method, url, rdr)
 	if err != nil {
-		return 0, nil, &UpstreamError{Err: err}
+		return 0, nil, nil, &UpstreamError{Err: err}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -176,7 +266,7 @@ func doStream(ctx context.Context, doer HTTPDoer, method, url string, headers ma
 	}
 	resp, err := doer.Do(req)
 	if err != nil {
-		return 0, nil, &UpstreamError{Err: err}
+		return 0, nil, nil, &UpstreamError{Err: err}
 	}
-	return resp.StatusCode, resp.Body, nil
+	return resp.StatusCode, resp.Header, resp.Body, nil
 }

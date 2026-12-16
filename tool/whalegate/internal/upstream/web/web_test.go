@@ -1,12 +1,16 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"whalegate/internal/config"
 	"whalegate/internal/ir"
+	"whalegate/internal/upstream"
 )
 
 func TestRenderBodySubstitutes(t *testing.T) {
@@ -252,11 +256,12 @@ func TestConversationKeyUsesPreviousResponseId(t *testing.T) {
 // The rule is deliberately two-sided. A recipe that claims to work must have a
 // login target, a cookie domain and a body that actually renders — a shipped
 // recipe that cannot render is a broken platform, and this catches it before a
-// user does. A recipe that is marked Unimplemented must NOT carry a chat path or
-// a body: keeping a plausible-looking path on a platform whose real protocol is
-// unknown is how a reader mistakes a guess for an integration. It must still name
-// a login URL and a cookie domain, because capturing the login is the one thing
-// such a recipe legitimately does.
+// user does. A recipe that is marked Unimplemented (or served by a native
+// adapter via Dedicated) must NOT carry a chat path or a body: keeping a
+// plausible-looking path on a platform whose real protocol is elsewhere is how a
+// reader mistakes a guess for an integration. It must still name a login URL and
+// a cookie domain, because capturing the login is the one thing such a recipe
+// legitimately does.
 func TestKnownRecipesRenderable(t *testing.T) {
 	req := &ir.Request{
 		Model: "m",
@@ -268,9 +273,9 @@ func TestKnownRecipesRenderable(t *testing.T) {
 		if r.LoginURL == "" || len(r.CookieDomains) == 0 {
 			t.Fatalf("recipe %s is incomplete: %+v", name, r)
 		}
-		if r.Unimplemented != "" {
+		if r.Unimplemented != "" || r.Dedicated != "" {
 			if r.ChatPath != "" || r.Body != "" {
-				t.Fatalf("recipe %s is marked unimplemented but still carries a chat path/body: %+v", name, r)
+				t.Fatalf("recipe %s is not run by the recipe engine but still carries a chat path/body: %+v", name, r)
 			}
 			continue
 		}
@@ -305,5 +310,87 @@ func TestEveryRecipeIsAWebSession(t *testing.T) {
 	// use either.
 	if (&config.Platform{Name: "x", Type: "no_such_recipe_type"}).IsWebSession() {
 		t.Fatal("an unknown type must not be treated as a web session")
+	}
+}
+
+// A waiter that has already looked up the entry must keep it alive: deleting on
+// the first release lets a third caller create a second mutex for the same
+// conversation and run concurrently with the waiter.
+func TestConversationLockSerializesWaiter(t *testing.T) {
+	locks := newConversationLocks()
+	unlockA := locks.lock("conv")
+
+	bAcquired := make(chan struct{})
+	releaseB := make(chan struct{})
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		unlock := locks.lock("conv")
+		close(bAcquired)
+		<-releaseB
+		unlock()
+	}()
+
+	// Wait until B has joined the entry (refs == 2); it is then blocked on the
+	// mutex itself, which is exactly the state the old release forgot about.
+	for {
+		locks.mu.Lock()
+		entry := locks.locks["conv"]
+		refs := 0
+		if entry != nil {
+			refs = entry.refs
+		}
+		locks.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	unlockA()
+	select {
+	case <-bAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("B never acquired the conversation lock")
+	}
+
+	cAcquired := make(chan struct{})
+	doneC := make(chan struct{})
+	go func() {
+		defer close(doneC)
+		unlock := locks.lock("conv")
+		close(cAcquired)
+		unlock()
+	}()
+	select {
+	case <-cAcquired:
+		t.Fatal("C acquired while B still held the conversation lock")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseB)
+	select {
+	case <-cAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("C never acquired after B released")
+	}
+	<-doneB
+	<-doneC
+}
+
+// Complete must refuse an Unimplemented recipe with the recipe's explanation,
+// not fail later on an empty body template.
+func TestCompleteRefusesUnimplementedRecipe(t *testing.T) {
+	a := &Adapter{Platform: "workbuddy", Recipe: Recipe{Unimplemented: "ACP required"}}
+	_, err := a.Complete(context.Background(), &ir.Request{}, upstream.Credential{})
+	if err == nil || !strings.Contains(err.Error(), "not usable yet") {
+		t.Fatalf("Complete = %v, want 'not usable yet'", err)
+	}
+	var unimplemented *UnimplementedError
+	if !errors.As(err, &unimplemented) {
+		t.Fatalf("Complete error = %T, want *UnimplementedError", err)
+	}
+	if unimplemented.Platform != "workbuddy" || unimplemented.Detail != "ACP required" {
+		t.Fatalf("UnimplementedError = %+v", unimplemented)
 	}
 }

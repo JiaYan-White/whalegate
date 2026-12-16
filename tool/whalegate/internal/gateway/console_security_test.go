@@ -17,6 +17,7 @@ func TestConsoleRejectsCrossOriginPost(t *testing.T) {
 	// it can reach the loopback listener.
 	r := httptest.NewRequest(http.MethodPost, "/api/keys", bytes.NewBufferString(`{"platform":"openrouter","api_key":"evil"}`))
 	r.Host = "127.0.0.1:8787"
+	r.RemoteAddr = "127.0.0.1:55555"
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Whalegate", "1")
 	r.Header.Set("Origin", "https://evil.example.com")
@@ -29,6 +30,7 @@ func TestConsoleRejectsCrossOriginPost(t *testing.T) {
 	// A loopback Origin is accepted.
 	r2 := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	r2.Host = "127.0.0.1:8787"
+	r2.RemoteAddr = "127.0.0.1:55555"
 	r2.Header.Set("Origin", "http://127.0.0.1:8787")
 	rec2 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec2, r2)
@@ -46,6 +48,7 @@ func TestConsoleRejectsPostWithoutHeader(t *testing.T) {
 	// request without X-Whalegate is refused before it reaches a handler.
 	r := httptest.NewRequest(http.MethodPost, "/api/keys", bytes.NewBufferString(`{"platform":"openrouter","api_key":"evil"}`))
 	r.Host = "127.0.0.1:8787"
+	r.RemoteAddr = "127.0.0.1:55555"
 	r.Header.Set("Content-Type", "text/plain")
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, r)
@@ -56,10 +59,28 @@ func TestConsoleRejectsPostWithoutHeader(t *testing.T) {
 	// GET needs no header: the page polls /api/state constantly.
 	r2 := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	r2.Host = "localhost:8787"
+	r2.RemoteAddr = "127.0.0.1:55555"
 	rec2 := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec2, r2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("headerless GET = %d, want 200", rec2.Code)
+	}
+}
+
+// A request from another machine can forge Host but not RemoteAddr. Binding the
+// proxy to 0.0.0.0 for a phone must not expose the console and its local keys.
+func TestConsoleRejectsNonLoopbackPeer(t *testing.T) {
+	up := keyedUpstream(t, "SECRET")
+	defer up.Close()
+	s := newTestServer(t, keylessConfig(up.URL))
+
+	r := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	r.Host = "127.0.0.1:8787"          // spoofed, as a LAN client would
+	r.RemoteAddr = "192.168.1.20:5555" // the real peer
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "loopback_only") {
+		t.Fatalf("LAN peer with loopback Host = %d body=%s, want 403 loopback_only", rec.Code, rec.Body.String())
 	}
 }
 

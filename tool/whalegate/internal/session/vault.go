@@ -234,6 +234,9 @@ type Status struct {
 	Browser     string    `json:"browser,omitempty"`
 	Readable    bool      `json:"readable"`
 	Expired     int       `json:"expired"`
+	// OAuth is set by the console when a sealed OAuth token exists alongside (or
+	// instead of) cookie storage. Status itself only knows about cookies.
+	OAuth bool `json:"oauth,omitempty"`
 }
 
 // Status reports whether a platform has a usable login.

@@ -207,5 +207,14 @@ func (v *Vault) writeSecretsLocked(platform string, doc *secretFile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(v.secretPath(platform), raw, 0o600)
+	// Write-then-rename, like Vault.Save: a crash mid-write must never truncate
+	// every saved key for a platform and leave it unparseable.
+	tmp := v.secretPath(platform) + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return fmt.Errorf("session: write secrets temp: %w", err)
+	}
+	if err := os.Rename(tmp, v.secretPath(platform)); err != nil {
+		return fmt.Errorf("session: replace secrets: %w", err)
+	}
+	return nil
 }

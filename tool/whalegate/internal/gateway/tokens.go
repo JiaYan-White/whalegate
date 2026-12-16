@@ -399,6 +399,13 @@ func (s *Server) isConfigTokenID(id string) bool {
 			}
 		}
 	}
+	if s.auto != nil {
+		for _, k := range s.auto.plainKeys() {
+			if configTokenID("auto", k) == id {
+				return true
+			}
+		}
+	}
 	return s.cfg.Auth.Token != "" && configTokenID("", s.cfg.Auth.Token) == id
 }
 
@@ -498,6 +505,16 @@ func (c *console) listTokens(w http.ResponseWriter) {
 			})
 		}
 	}
+	if s.auto != nil {
+		for _, k := range s.auto.plainKeys() {
+			out = append(out, tokenView{
+				ID:       configTokenID("auto", k),
+				Platform: "auto",
+				Hint:     keyHint([]string{k}),
+				Source:   "config",
+			})
+		}
+	}
 	if s.cfg.Auth.Token != "" {
 		out = append(out, tokenView{
 			ID:       configTokenID("", s.cfg.Auth.Token),
@@ -525,7 +542,13 @@ func (c *console) createToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := strings.TrimSpace(req.Platform)
-	if platform != "" {
+	if platform == "auto" {
+		if s.auto == nil {
+			writeError(w, http.StatusBadRequest, "invalid_request",
+				"auto 路由未启用（需在 config.yaml 中设置 auto.enabled: true）")
+			return
+		}
+	} else if platform != "" {
 		if _, ok := s.byName[platform]; !ok {
 			writeError(w, http.StatusBadRequest, "invalid_request",
 				"没有名为 "+platform+" 的平台；全局令牌请把 platform 留空")

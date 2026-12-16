@@ -7,7 +7,7 @@ require (
 	github.com/bogdanfinn/tls-client v1.18.1
 	github.com/gorilla/websocket v1.5.3
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
-	golang.org/x/sys v0.51.0 // pinned by third_party/go-webview2
+	golang.org/x/sys v0.51.0 // pinned by go-webview2
 	gopkg.in/yaml.v3 v3.0.1
 )
 

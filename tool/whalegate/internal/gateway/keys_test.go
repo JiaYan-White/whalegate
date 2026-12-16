@@ -53,6 +53,9 @@ func consoleRequest(t *testing.T, s *Server, method, target string, body string)
 		r.Header.Set("Content-Type", "application/json")
 	}
 	r.Host = "127.0.0.1:8787"
+	// Console routes require a loopback TCP peer as well as a loopback Host;
+	// httptest.NewRequest's default 192.0.2.1:1234 is not one.
+	r.RemoteAddr = "127.0.0.1:55555"
 	// The client-facing key the config declares; console routes ignore it.
 	r.Header.Set("Authorization", "Bearer LOCAL")
 	// Console state-changing routes require this header; harmless on GET and on
@@ -304,6 +307,7 @@ func TestKeysRequiresLoopbackHost(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet, "/api/keys", nil)
 	r.Host = "evil.example.com"
+	r.RemoteAddr = "127.0.0.1:55555"
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, r)
 	if rec.Code == http.StatusOK {

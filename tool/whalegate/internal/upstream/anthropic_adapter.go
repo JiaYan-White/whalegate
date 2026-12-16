@@ -3,7 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"os"
 
 	"whalegate/internal/ir"
 	"whalegate/internal/protocol/anthropic"
@@ -49,14 +49,17 @@ func (a *AnthropicAdapter) Stream(ctx context.Context, req *ir.Request, cred Cre
 	if err != nil {
 		return nil, err
 	}
-	status, reader, err := doStream(ctx, a.Doer, "POST", joinURL(a.BaseURL, "/v1/messages"), a.headers(cred), body)
+	if p := os.Getenv("WHALEGATE_DUMP"); p != "" {
+		_ = os.WriteFile(p, body, 0o644)
+	}
+	status, header, reader, err := doStream(ctx, a.Doer, "POST", joinURL(a.BaseURL, "/v1/messages"), a.headers(cred), body)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		data, _ := io.ReadAll(reader)
+		data := ReadErrorBody(reader)
 		reader.Close()
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	defer reader.Close()
 
@@ -79,14 +82,17 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, req *ir.Request, cred C
 	if err != nil {
 		return nil, err
 	}
+	if p := os.Getenv("WHALEGATE_DUMP"); p != "" {
+		_ = os.WriteFile(p, body, 0o644)
+	}
 	h := a.headers(cred)
 	delete(h, "Accept")
-	status, data, err := doJSON(ctx, a.Doer, "POST", joinURL(a.BaseURL, "/v1/messages"), h, body)
+	status, header, data, err := doJSON(ctx, a.Doer, "POST", joinURL(a.BaseURL, "/v1/messages"), h, body)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	items, usage, finish, err := anthropic.DecodeResponse(data)
 	if err != nil {
@@ -100,12 +106,12 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, req *ir.Request, cred C
 func (a *AnthropicAdapter) Models(ctx context.Context, cred Credential) ([]string, error) {
 	h := a.headers(cred)
 	delete(h, "Accept")
-	status, data, err := doJSON(ctx, a.Doer, "GET", joinURL(a.BaseURL, "/v1/models"), h, nil)
+	status, header, data, err := doJSON(ctx, a.Doer, "GET", joinURL(a.BaseURL, "/v1/models"), h, nil)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, &UpstreamError{Status: status, Body: string(data)}
+		return nil, NewStatusError(status, header.Get("Retry-After"), data)
 	}
 	var out struct {
 		Data []struct {

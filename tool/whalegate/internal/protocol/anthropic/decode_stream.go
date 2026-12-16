@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"whalegate/internal/ir"
 )
@@ -93,13 +94,13 @@ func DecodeStream(r io.Reader, emit func(*ir.Event) error) ([]ir.Item, *ir.Usage
 			}
 			switch ev.Delta.Type {
 			case "text_delta":
-				items[idx].Content = appendText(items[idx].Content, ev.Delta.Text)
+				items[idx].Content = appendText(items[idx].Content, ir.PartOutputText, ev.Delta.Text)
 				_ = send(&ir.Event{Type: ir.EventTextDelta, ItemID: itemID[head.Index], Index: idx, Delta: ev.Delta.Text})
 			case "input_json_delta":
 				items[idx].Arguments += ev.Delta.PartialJSON
 				_ = send(&ir.Event{Type: ir.EventArgsDelta, ItemID: itemID[head.Index], Index: idx, Delta: ev.Delta.PartialJSON})
 			case "thinking_delta":
-				items[idx].Summary = appendText(items[idx].Summary, ev.Delta.Thinking)
+				items[idx].Summary = appendText(items[idx].Summary, ir.PartSummaryText, ev.Delta.Thinking)
 				_ = send(&ir.Event{Type: ir.EventReasoningDelta, ItemID: itemID[head.Index], Index: idx, Delta: ev.Delta.Thinking})
 			case "signature_delta":
 				items[idx].EncryptedContent += ev.Delta.Signature
@@ -138,17 +139,18 @@ func DecodeStream(r io.Reader, emit func(*ir.Event) error) ([]ir.Item, *ir.Usage
 	return items, usage, stopReason, nil
 }
 
-func appendText(parts []ir.Part, text string) []ir.Part {
+func appendText(parts []ir.Part, typ ir.PartType, text string) []ir.Part {
 	if len(parts) > 0 {
 		parts[len(parts)-1].Text += text
 		return parts
 	}
-	return append(parts, ir.Part{Type: ir.PartOutputText, Text: text})
+	return append(parts, ir.Part{Type: typ, Text: text})
 }
 
-var idCounter uint64
+// idCounter is process-wide and shared by every concurrent stream, so it is
+// atomic; a plain ++ here is a data race the race detector flags.
+var idCounter atomic.Uint64
 
 func newID() string {
-	idCounter++
-	return fmt.Sprintf("msg_%d", idCounter)
+	return fmt.Sprintf("msg_%d", idCounter.Add(1))
 }

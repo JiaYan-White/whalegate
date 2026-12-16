@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"whalegate/internal/config"
@@ -22,6 +24,41 @@ import (
 	"whalegate/internal/upstream/web"
 )
 
+// routeTarget is what a protocol handler serves: either one fixed platform
+// route, or the aggregated auto route whose candidates are chosen per request.
+type routeTarget struct {
+	auto   bool
+	label  string
+	routes []*platformRoute
+}
+
+func (t *routeTarget) fallbackLabel() string {
+	if t.label != "" {
+		return t.label
+	}
+	if len(t.routes) == 1 && t.routes[0] != nil {
+		return t.routes[0].cfg.Name
+	}
+	return "auto"
+}
+
+func routeLabel(route *platformRoute, fallback string) string {
+	if route != nil {
+		return route.cfg.Name
+	}
+	return fallback
+}
+
+// targetRoutes resolves the candidate list for a decoded request. For auto the
+// requested model is validated (and a virtual "auto" model is rewritten to a
+// concrete one) before any upstream is contacted.
+func (s *Server) targetRoutes(tgt *routeTarget, req *ir.Request) ([]*platformRoute, error) {
+	if tgt.auto {
+		return s.autoPick(req)
+	}
+	return tgt.routes, nil
+}
+
 // handleModels returns the platform's model list: configured models if any,
 // otherwise whatever the upstream reports (best effort).
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, route *platformRoute) {
@@ -31,6 +68,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, route *pla
 		if len(accts) > 0 {
 			if ids, err := route.adapter.Models(r.Context(), s.credentialFor(route, accts[0])); err == nil {
 				models = ids
+				if s.models != nil {
+					s.models.set(route.cfg.Name, normalizeModelIDs(ids), nil)
+				}
 			} else {
 				s.log.Warn("models: upstream list failed", "platform", route.cfg.Name, "err", err)
 			}
@@ -57,8 +97,21 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 	return body, true
 }
 
-// handleResponses serves POST /v1/responses.
+func writeSSEHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+}
+
+// handleResponses serves POST /v1/responses for one platform.
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *platformRoute) {
+	s.serveResponses(w, r, &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}})
+}
+
+// serveResponses serves POST /v1/responses for a fixed route or auto.
+func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *routeTarget) {
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
@@ -73,10 +126,26 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *
 		_ = os.WriteFile(os.Getenv("WHALEGATE_DUMP_CLIENT"), body, 0o644)
 	}
 	reqRecFrom(r.Context()).setModel(req.Model)
+	routes, err := s.targetRoutes(tgt, req)
+	if err != nil {
+		s.writeTargetError(w, err)
+		return
+	}
+	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("resp")
 
 	if !req.Stream {
-		s.completeResponses(w, r, route, req, id)
+		if !s.acquireRequestSlot(r.Context()) {
+			writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent requests")
+			return
+		}
+		defer s.releaseRequestSlot()
+		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
+		if err != nil {
+			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
+			return
+		}
+		writeJSON(w, http.StatusOK, responses.ResponseFromItems(id, req.Model, res.Items, res.Usage, "completed"))
 		return
 	}
 	reqRecFrom(r.Context()).setStream(true)
@@ -87,54 +156,57 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, route *
 	}
 	defer s.releaseStreamSlot()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-
 	enc := responses.NewStreamEncoder(w, id, req.Model)
-	res, err := s.streamWithFailover(r.Context(), route, req, func(ev *ir.Event) error {
+	started := false
+	emit := func(ev *ir.Event) error {
+		if !started {
+			started = true
+			writeSSEHeaders(w)
+		}
 		if e := enc.Write(ev); e != nil {
 			return e
 		}
 		flush()
 		return nil
-	})
+	}
+	res, used, err := s.streamAcross(r.Context(), tgt, routes, req, emit)
+	label := routeLabel(used, tgt.fallbackLabel())
 	if err != nil {
-		s.log.Error("responses stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
-		flush()
+		if started {
+			s.log.Error("responses stream failed", "platform", label, "err", err)
+			_ = enc.WriteError(s.streamErrorText(label, err))
+			flush()
+			return
+		}
+		s.writeUpstreamError(w, label, err)
 		return
+	}
+	if !started {
+		started = true
+		writeSSEHeaders(w)
 	}
 	// Close with a terminal event the upstream may not have sent.
 	_ = enc.Write(&ir.Event{Type: ir.EventCompleted, Finish: res.Finish, Usage: res.Usage})
 	flush()
 }
 
-// completeResponses serves a non-streaming Responses request.
-func (s *Server) completeResponses(w http.ResponseWriter, r *http.Request, route *platformRoute, req *ir.Request, id string) {
-	res, err := s.completeWithFailover(r.Context(), route, req)
-	if err != nil {
-		s.writeUpstreamError(w, route.cfg.Name, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, responses.ResponseFromItems(id, req.Model, res.Items, res.Usage, "completed"))
+// handleChatCompletions serves POST /v1/chat/completions for one platform.
+func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, route *platformRoute) {
+	s.serveChatCompletions(w, r, &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}})
 }
 
-// handleMessages serves POST /v1/messages (Anthropic dialect).
-// handleChatCompletions serves POST /v1/chat/completions (OpenAI Chat dialect).
+// serveChatCompletions serves POST /v1/chat/completions (OpenAI Chat dialect).
 //
 // This is the protocol a client uses when it is not Codex: chat is what almost
 // every SDK, UI and "OpenAI-compatible" tool speaks. It is also the protocol the
 // gateway translates IR *down* into when the platform behind it is Chat-only.
-func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, route *platformRoute) {
+func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, tgt *routeTarget) {
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
@@ -149,13 +221,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 		_ = os.WriteFile(p, body, 0o644)
 	}
 	reqRecFrom(r.Context()).setModel(req.Model)
+	routes, err := s.targetRoutes(tgt, req)
+	if err != nil {
+		s.writeTargetError(w, err)
+		return
+	}
+	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("chatcmpl")
 	now := time.Now().Unix()
 
 	if !req.Stream {
-		res, err := s.completeWithFailover(r.Context(), route, req)
+		if !s.acquireRequestSlot(r.Context()) {
+			writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent requests")
+			return
+		}
+		defer s.releaseRequestSlot()
+		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
 		if err != nil {
-			s.writeUpstreamError(w, route.cfg.Name, err)
+			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
 		writeJSON(w, http.StatusOK, chat.ResponseFromItems(id, req.Model, now, res.Items, res.Usage, res.Finish))
@@ -169,31 +252,40 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 	}
 	defer s.releaseStreamSlot()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-
 	enc := chat.NewStreamEncoder(w, id, req.Model, now)
-	res, err := s.streamWithFailover(r.Context(), route, req, func(ev *ir.Event) error {
+	started := false
+	emit := func(ev *ir.Event) error {
+		if !started {
+			started = true
+			writeSSEHeaders(w)
+		}
 		if e := enc.Write(ev); e != nil {
 			return e
 		}
 		flush()
 		return nil
-	})
+	}
+	res, used, err := s.streamAcross(r.Context(), tgt, routes, req, emit)
+	label := routeLabel(used, tgt.fallbackLabel())
 	if err != nil {
-		s.log.Error("chat stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
-		flush()
+		if started {
+			s.log.Error("chat stream failed", "platform", label, "err", err)
+			_ = enc.WriteError(s.streamErrorText(label, err))
+			flush()
+			return
+		}
+		s.writeUpstreamError(w, label, err)
 		return
+	}
+	if !started {
+		started = true
+		writeSSEHeaders(w)
 	}
 	// The upstream may have ended without a terminal frame; close the stream so
 	// the client is never left waiting on a dangling SSE connection.
@@ -201,8 +293,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, r
 	flush()
 }
 
-// handleMessages serves POST /v1/messages (Anthropic dialect).
+// handleMessages serves POST /v1/messages for one platform.
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *platformRoute) {
+	s.serveMessages(w, r, &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}})
+}
+
+// serveMessages serves POST /v1/messages (Anthropic dialect).
+func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, tgt *routeTarget) {
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
@@ -212,13 +309,28 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	req.RawBody = body
+	if p := os.Getenv("WHALEGATE_DUMP_CLIENT"); p != "" {
+		_ = os.WriteFile(p, body, 0o644)
+	}
+	reqRecFrom(r.Context()).setModel(req.Model)
+	routes, err := s.targetRoutes(tgt, req)
+	if err != nil {
+		s.writeTargetError(w, err)
+		return
+	}
 	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("msg")
 
 	if !req.Stream {
-		res, err := s.completeWithFailover(r.Context(), route, req)
+		if !s.acquireRequestSlot(r.Context()) {
+			writeError(w, http.StatusServiceUnavailable, "busy", "too many concurrent requests")
+			return
+		}
+		defer s.releaseRequestSlot()
+		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
 		if err != nil {
-			s.writeUpstreamError(w, route.cfg.Name, err)
+			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
 		writeJSON(w, http.StatusOK, anthropic.ResponseFromItems(id, res.Items, res.Usage, anthropicStopReason(res.Finish)))
@@ -232,49 +344,145 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request, route *p
 	}
 	defer s.releaseStreamSlot()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-
 	enc := anthropic.NewStreamEncoder(w, id, req.Model)
-	res, err := s.streamWithFailover(r.Context(), route, req, func(ev *ir.Event) error {
+	started := false
+	emit := func(ev *ir.Event) error {
+		if !started {
+			started = true
+			writeSSEHeaders(w)
+		}
 		if e := enc.Write(ev); e != nil {
 			return e
 		}
 		flush()
 		return nil
-	})
+	}
+	res, used, err := s.streamAcross(r.Context(), tgt, routes, req, emit)
+	label := routeLabel(used, tgt.fallbackLabel())
 	if err != nil {
-		s.log.Error("messages stream failed", "platform", route.cfg.Name, "err", err)
-		_ = enc.WriteError(s.streamErrorText(route.cfg.Name, err))
-		flush()
+		if started {
+			s.log.Error("messages stream failed", "platform", label, "err", err)
+			_ = enc.WriteError(s.streamErrorText(label, err))
+			flush()
+			return
+		}
+		s.writeUpstreamError(w, label, err)
 		return
+	}
+	if !started {
+		started = true
+		writeSSEHeaders(w)
 	}
 	_ = enc.Write(&ir.Event{Type: ir.EventCompleted, Finish: res.Finish, Usage: res.Usage})
 	flush()
 }
 
-// streamWithFailover tries each account in pool order until one starts
-// streaming. Once the first event has been emitted to the client a retry is
-// impossible, so a mid-stream failure is returned rather than retried.
-func (s *Server) streamWithFailover(ctx context.Context, route *platformRoute, req *ir.Request, emit func(*ir.Event) error) (*upstream.Result, error) {
+// autoCanTryNext reports whether an error from one platform means the auto
+// router should move on to the next candidate.
+func autoCanTryNext(tgt *routeTarget, err error) bool {
+	if err == nil || !tgt.auto {
+		return false
+	}
+	var ple *platformLimitError
+	if errors.As(err, &ple) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, web.ErrNotLoggedIn) || errors.Is(err, session.ErrExpired) {
+		return true
+	}
+	var ue *upstream.UpstreamError
+	if errors.As(err, &ue) {
+		if retryable(err) {
+			return true
+		}
+		// Pass-through platforms (empty models list) can reject a model this
+		// provider does not offer; another candidate may still have it.
+		if ue.Status == http.StatusNotFound {
+			return true
+		}
+	}
+	return false
+}
+
+// streamAcross tries each candidate route until one starts streaming. Failover
+// between routes is only possible before the first event reaches the client;
+// once started, a mid-stream error is returned rather than retried.
+func (s *Server) streamAcross(ctx context.Context, tgt *routeTarget, routes []*platformRoute, req *ir.Request, emit func(*ir.Event) error) (*upstream.Result, *platformRoute, error) {
+	var lastErr error
+	var lastRoute *platformRoute
+	for _, route := range routes {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		release, lerr := route.acquireStream(ctx)
+		if lerr != nil {
+			lastErr, lastRoute = lerr, route
+			continue
+		}
+		emitted := false
+		res, err := s.streamOnRoute(ctx, route, req, emit, &emitted)
+		release()
+		if err == nil {
+			route.recordSuccess()
+			return res, route, nil
+		}
+		lastErr, lastRoute = err, route
+		if ctx.Err() == nil {
+			route.recordFailure(err)
+		}
+		if emitted || ctx.Err() != nil || len(routes) == 1 || !autoCanTryNext(tgt, err) {
+			return res, route, err
+		}
+		s.log.Warn("auto route failed, trying next platform",
+			"platform", route.cfg.Name, "model", req.Model, "err", err)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no routes available")
+	}
+	return nil, lastRoute, lastErr
+}
+
+// streamOnRoute tries each account of one platform, with the first-byte timer
+// cancelled as soon as the first event arrives.
+func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *ir.Request, emit func(*ir.Event) error, emitted *bool) (*upstream.Result, error) {
+	reqRecFrom(ctx).setRoutePlatform(route.cfg.Name)
 	accts := route.pool.Acquire()
+	if len(accts) == 0 {
+		return nil, errors.New("no accounts available")
+	}
+	timeout := route.firstByteTimeout
+	if timeout <= 0 {
+		timeout = defaultFirstByteTimeout
+	}
 	var lastErr error
 	for _, acct := range accts {
-		emitted := false
-		guard := func(ev *ir.Event) error {
-			emitted = true
-			return emit(ev)
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
 		}
-		res, err := route.adapter.Stream(ctx, req, s.credentialFor(route, acct), guard)
+		reqRecFrom(ctx).setAccount(acct.Label)
+		attemptCtx, cancel := context.WithCancel(ctx)
+		timer := time.AfterFunc(timeout, cancel)
+		res, err := route.adapter.Stream(attemptCtx, req, s.credentialFor(route, acct), func(ev *ir.Event) error {
+			timer.Stop()
+			*emitted = true
+			return emit(ev)
+		})
+		timer.Stop()
+		timedOut := attemptCtx.Err() != nil && ctx.Err() == nil
+		cancel()
 		if err == nil {
 			route.pool.Warm(acct.Label)
 			rec := reqRecFrom(ctx)
@@ -282,10 +490,13 @@ func (s *Server) streamWithFailover(ctx context.Context, route *platformRoute, r
 			rec.setUsage(res.Usage)
 			return res, nil
 		}
-		if emitted || ctx.Err() != nil {
-			return res, err
+		if timedOut && !*emitted {
+			err = &upstream.UpstreamError{Err: fmt.Errorf("no first byte within %s", timeout)}
 		}
 		lastErr = err
+		if *emitted || ctx.Err() != nil {
+			return res, err
+		}
 		if retryable(err) {
 			route.pool.Cool(acct.Label, cooldownFor(err))
 			s.log.Warn("account failed, trying next", "platform", route.cfg.Name, "account", acct.Label, "err", err)
@@ -299,11 +510,59 @@ func (s *Server) streamWithFailover(ctx context.Context, route *platformRoute, r
 	return nil, lastErr
 }
 
-// completeWithFailover is the non-streaming analogue: safe to retry freely.
-func (s *Server) completeWithFailover(ctx context.Context, route *platformRoute, req *ir.Request) (*upstream.Result, error) {
+// completeAcross tries candidate routes for a non-streaming turn. Unlike a
+// stream, the whole request can be retried on the next platform safely.
+func (s *Server) completeAcross(ctx context.Context, tgt *routeTarget, routes []*platformRoute, req *ir.Request) (*upstream.Result, *platformRoute, error) {
+	var lastErr error
+	var lastRoute *platformRoute
+	for _, route := range routes {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		release, lerr := route.acquireRequest(ctx)
+		if lerr != nil {
+			lastErr, lastRoute = lerr, route
+			continue
+		}
+		res, err := s.completeOnRoute(ctx, route, req)
+		release()
+		if err == nil {
+			route.recordSuccess()
+			return res, route, nil
+		}
+		lastErr, lastRoute = err, route
+		if ctx.Err() == nil {
+			route.recordFailure(err)
+		}
+		if ctx.Err() != nil || len(routes) == 1 || !autoCanTryNext(tgt, err) {
+			return nil, route, err
+		}
+		s.log.Warn("auto route failed, trying next platform",
+			"platform", route.cfg.Name, "model", req.Model, "err", err)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no routes available")
+	}
+	return nil, lastRoute, lastErr
+}
+
+// completeOnRoute tries each account of one platform for a non-streaming turn.
+func (s *Server) completeOnRoute(ctx context.Context, route *platformRoute, req *ir.Request) (*upstream.Result, error) {
+	reqRecFrom(ctx).setRoutePlatform(route.cfg.Name)
 	accts := route.pool.Acquire()
+	if len(accts) == 0 {
+		return nil, errors.New("no accounts available")
+	}
 	var lastErr error
 	for _, acct := range accts {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		reqRecFrom(ctx).setAccount(acct.Label)
 		res, err := route.adapter.Complete(ctx, req, s.credentialFor(route, acct))
 		if err == nil {
 			route.pool.Warm(acct.Label)
@@ -325,11 +584,58 @@ func (s *Server) completeWithFailover(ctx context.Context, route *platformRoute,
 	return nil, lastErr
 }
 
+// streamWithFailover is the single-route entry point kept for callers that
+// already hold a route (and for tests).
+func (s *Server) streamWithFailover(ctx context.Context, route *platformRoute, req *ir.Request, emit func(*ir.Event) error) (*upstream.Result, error) {
+	tgt := &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}}
+	res, _, err := s.streamAcross(ctx, tgt, tgt.routes, req, emit)
+	return res, err
+}
+
+// completeWithFailover is the single-route non-streaming analogue.
+func (s *Server) completeWithFailover(ctx context.Context, route *platformRoute, req *ir.Request) (*upstream.Result, error) {
+	tgt := &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}}
+	res, _, err := s.completeAcross(ctx, tgt, tgt.routes, req)
+	return res, err
+}
+
+// writeTargetError writes an error produced while selecting a route (before
+// any upstream call).
+func (s *Server) writeTargetError(w http.ResponseWriter, err error) {
+	var rse *routeSelectError
+	if errors.As(err, &rse) {
+		writeError(w, rse.status, rse.code, rse.message)
+		return
+	}
+	s.writeUpstreamError(w, "", err)
+}
+
 // writeUpstreamError maps an upstream failure to a client-facing error.
 //
 // platform 只用于把话说明白（"pollinations 限流了"比"upstream: status 429"有用）；
 // 具体的归类规则在 explain.go，那边有单测。
 func (s *Server) writeUpstreamError(w http.ResponseWriter, platform string, err error) {
+	var ple *platformLimitError
+	if errors.As(err, &ple) {
+		secs := int(math.Ceil(ple.RetryAfter.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, ple.Code, ple.Message)
+		return
+	}
+	var rse *routeSelectError
+	if errors.As(err, &rse) {
+		writeError(w, rse.status, rse.code, rse.message)
+		return
+	}
+	var unimplemented *web.UnimplementedError
+	if errors.As(err, &unimplemented) {
+		writeError(w, http.StatusNotImplemented, "not_implemented",
+			"this platform is not implemented yet: "+unimplemented.Detail)
+		return
+	}
 	// A missing or dead web login is a user-actionable state, not a gateway
 	// fault: answer 401 with a message that says what to do, so the client and
 	// the console both surface "sign in" instead of a generic 502.
@@ -350,6 +656,13 @@ func (s *Server) writeUpstreamError(w http.ResponseWriter, platform string, err 
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
+		if ue.RetryAfter > 0 {
+			secs := int(math.Ceil(ue.RetryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
 		code, msg := explainUpstream(platform, ue)
 		writeError(w, status, code, msg)
 		return
@@ -369,14 +682,6 @@ func retryable(err error) bool {
 	// 401/403: a dead or revoked key in the pool must not stop the next account
 	// from being tried. 429 and 5xx are transient.
 	return ue.Status == 401 || ue.Status == 403 || ue.Status == 429 || (ue.Status >= 500 && ue.Status <= 599)
-}
-
-func cooldownFor(err error) time.Duration {
-	var ue *upstream.UpstreamError
-	if errors.As(err, &ue) && ue.Status == 429 {
-		return 30 * time.Second
-	}
-	return 10 * time.Second
 }
 
 func anthropicStopReason(finish string) string {

@@ -27,9 +27,15 @@ type LoginRequest struct {
 	Browser string
 	// ProfileDir is the scratch --user-data-dir for this login.
 	ProfileDir string
-	// CheckURL, when set, is polled for a 2xx/3xx to decide "login finished".
-	// Empty means "wait for the user to press Done".
+	// CheckURL, when set, is polled for a 2xx to decide "login finished".
 	CheckURL string
+
+	// Capture, when closed, tells the flow to save the cookies immediately.
+	// The console's "完成登录" button drives it; it is what makes a recipe
+	// without CheckURL (workbuddy) usable at all. It is safe to close before
+	// the browser is ready: a closed channel stays ready, so the signal cannot
+	// be lost.
+	Capture <-chan struct{}
 
 	// Timeout bounds the whole flow.
 	Timeout time.Duration
@@ -140,7 +146,7 @@ func Do(ctx context.Context, vault *session.Vault, req LoginRequest) (*LoginResu
 	}()
 
 	status("等待调试端口就绪…")
-	target, err := waitForTarget(port, func(t cdpTarget) bool {
+	target, err := waitForTarget(ctx, port, func(t cdpTarget) bool {
 		return strings.HasPrefix(t.URL, "http") || strings.HasPrefix(t.URL, "about:")
 	}, time.Now().Add(30*time.Second))
 	if err != nil {
@@ -155,30 +161,20 @@ func Do(ctx context.Context, vault *session.Vault, req LoginRequest) (*LoginResu
 
 	status("请在弹出的浏览器里完成登录…")
 	if req.CheckURL != "" {
-		status("登录后会检测到并自动收尾")
+		status("登录成功会自动检测；也可以随时回到控制台点「完成登录」")
+	} else {
+		status("登录完成后，回到控制台点「完成登录」")
 	}
 
-	// Wait for either the user's Done signal (via ctx) or a successful probe of
-	// CheckURL. The console drives the former; a platform that exposes a cheap
-	// authenticated endpoint uses the latter.
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	deadline := time.Now().Add(req.Timeout)
-	done := false
-	for !done {
-		select {
-		case <-ctx.Done():
-			// The user pressed "capture now": fall through and capture.
-			done = true
-		case <-ticker.C:
-			if time.Now().After(deadline) {
-				return nil, fmt.Errorf("launcher: login timed out after %s", req.Timeout)
-			}
-			if req.CheckURL != "" && probeLogin(client, req.CheckURL) {
-				status("检测到已登录，正在保存…")
-				done = true
-			}
+	check := func() bool {
+		if req.CheckURL == "" || !probeLogin(client, req.CheckURL) {
+			return false
 		}
+		status("检测到已登录，正在保存…")
+		return true
+	}
+	if err := waitForLogin(ctx, req.Capture, check, req.Timeout, 2*time.Second); err != nil {
+		return nil, err
 	}
 
 	status("正在读取登录状态…")
@@ -217,10 +213,43 @@ func Do(ctx context.Context, vault *session.Vault, req LoginRequest) (*LoginResu
 	return &LoginResult{Session: sess, Browser: b.Name, Cookies: len(sess.Cookies), Duration: time.Since(started)}, nil
 }
 
+// waitForLogin blocks until the user signals capture, check reports a finished
+// login, the context is canceled, or timeout elapses.
+//
+// interval is a parameter so tests can exercise the probe branch without
+// waiting two real seconds.
+func waitForLogin(ctx context.Context, capture <-chan struct{}, check func() bool, timeout, interval time.Duration) error {
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("launcher: login canceled: %w", ctx.Err())
+		case <-capture:
+			return nil
+		case <-deadline.C:
+			return fmt.Errorf("launcher: login timed out after %s", timeout)
+		case <-ticker.C:
+			if check != nil && check() {
+				return nil
+			}
+		}
+	}
+}
+
 // probeLogin evaluates a HEAD-like probe from inside the page so it carries the
 // browser's own cookies and TLS session.
+//
+// A redirect is treated as "not logged in": fetch follows it, and these APIs
+// redirect unauthenticated callers to the login page, whose 200 must not be
+// mistaken for a completed session.
 func probeLogin(c *cdpClient, url string) bool {
-	expr := fmt.Sprintf(`(async()=>{try{const r=await fetch(%q,{credentials:"include",method:"GET"});return r.status>=200&&r.status<400;}catch(e){return false;}})()`, url)
+	expr := fmt.Sprintf(`(async()=>{try{const r=await fetch(%q,{credentials:"include",method:"GET"});return r.ok&&!r.redirected;}catch(e){return false;}})()`, url)
 	raw, err := c.call("Runtime.evaluate", map[string]any{
 		"expression":    expr,
 		"awaitPromise":  true,
@@ -259,43 +288,6 @@ func userAgentOf(c *cdpClient) string {
 		return ""
 	}
 	return out.Result.Value
-}
-
-// Capture reads the current cookie jar of a still-open login browser without
-// waiting: used by the console's "save now" button.
-func Capture(ctx context.Context, vault *session.Vault, platform, label string, port int, domains []string, browser string) (*LoginResult, error) {
-	start := time.Now()
-	target, err := waitForTarget(port, func(t cdpTarget) bool { return t.Type == "page" }, time.Now().Add(10*time.Second))
-	if err != nil {
-		return nil, err
-	}
-	client, err := dialCDP(target.WebSocketDebuggerURL, 10*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	cookies, err := getAllCookies(client, domains, 15*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	if len(cookies) == 0 {
-		return nil, fmt.Errorf("launcher: no cookies captured")
-	}
-	sess := &session.Session{Platform: platform, Label: label, Browser: browser, UserAgent: userAgentOf(client)}
-	for _, ck := range cookies {
-		var expires int64
-		if !ck.Session && ck.Expires > 0 {
-			expires = int64(ck.Expires)
-		}
-		sess.Cookies = append(sess.Cookies, session.Cookie{
-			Name: ck.Name, Value: ck.Value, Domain: ck.Domain, Path: ck.Path,
-			Secure: ck.Secure, HTTPOnly: ck.HTTPOnly, Expires: expires,
-		})
-	}
-	if err := vault.Save(sess); err != nil {
-		return nil, err
-	}
-	return &LoginResult{Session: sess, Browser: browser, Cookies: len(sess.Cookies), Duration: time.Since(start)}, nil
 }
 
 func sanitizeDir(name string) string {

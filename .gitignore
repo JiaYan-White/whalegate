@@ -6,7 +6,6 @@ tool/.gopath/
 # 二进制和发布目录都用 make release 重新生成，不占仓库体积。
 *.exe
 whalegate-release/
-toolx/
 
 # --- 本地测试痕迹 ---
 # Codex 测试 HOME：session 日志、sqlite 库、缓存，属于运行时数据。
@@ -30,7 +29,11 @@ desktop.ini
 # .dev-config.yaml 把 session_dir 指到这里，里面是本机加密凭据与令牌。
 .dev-sessions/
 
-# --- 一次性工具报告 ---
-# acl-recovery 是排查 Windows ACL 时留下的 JSONL 报告，属一次性的诊断产物，
-# 没有复现价值，不入库。文件本身留在本机，不删。
-tool/acl-recovery/*.jsonl
+# --- personal local configuration ---
+# The tracked template is tool/whalegate/config.example.yaml. Real local configs
+# may contain private endpoints, account labels or paths and stay untracked.
+.dev-config.yaml
+tool/whalegate/config.yaml
+
+# --- 本地窗口/原生测试目录 ---
+WhalegateNativeTest/
