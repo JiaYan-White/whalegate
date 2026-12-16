@@ -27,4 +27,4 @@ go run ./cmd/gateway -headless -config config.yaml
 
 ## 许可
 
-尚未添加 LICENSE 文件。在补充许可证之前，默认保留所有权利。
+本项目采用 [MIT 许可证](LICENSE)。
