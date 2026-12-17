@@ -21,7 +21,7 @@ import (
 // particular ciphertext shape is used.
 func newTestVault(t *testing.T) *session.Vault {
 	t.Helper()
-	v, err := session.OpenVault(t.TempDir(), session.NewSealer())
+	v, err := session.OpenVault(newTempDir(t), session.NewSealer())
 	if err != nil {
 		t.Fatalf("open vault: %v", err)
 	}

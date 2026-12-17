@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,7 +32,7 @@ import (
 )
 
 // version is overridable at build time with -ldflags "-X main.version=...".
-var version = "dev"
+var version = "0.4.1"
 
 func main() {
 	var (
@@ -61,9 +62,22 @@ func main() {
 	log := newLogger(*logLevel)
 	slog.SetDefault(log)
 
-	cfg, err := config.Load(*cfgPath)
+	// The config is searched beside the exe and in AppData as well as the
+	// working directory, and a missing file gets a starter template rather than
+	// an immediate crash: a freshly downloaded exe has nothing next to it.
+	cfgFile, cfgFound := findConfig(*cfgPath)
+	if !cfgFound {
+		if written, werr := ensureConfig(cfgFile); werr == nil {
+			cfgFile, cfgFound = written, true
+			log.Warn("no config.yaml found; wrote a starter template", "path", written)
+		} else {
+			log.Error("could not write a starter config", "path", cfgFile, "err", werr)
+		}
+	}
+	cfg, err := config.Load(cfgFile)
 	if err != nil {
-		fail(gui, log, "config load failed", err)
+		title, detail := explainConfigFailure(cfgFile, err, log)
+		failWith(gui, log, title, err.Error()+detail, cfgFile)
 		return
 	}
 	for _, p := range cfg.Platforms {
@@ -86,7 +100,7 @@ func main() {
 	// One gateway per config directory. A second desktop double-click must open
 	// the running console, not start a twin that steals a fallback port and
 	// fights over the vault and the WorkBuddy token chain.
-	if err := srv.AcquireInstanceLock(configDir(*cfgPath)); err != nil {
+	if err := srv.AcquireInstanceLock(configDir(cfgFile)); err != nil {
 		if info, running := gateway.AsInstanceConflict(err); running {
 			// The lock file names the console of the instance that holds it. A
 			// descriptor inherited across a crash (or a stale copy) can leave it
@@ -167,27 +181,57 @@ func main() {
 }
 
 // fail reports a startup failure where the user can see it.
+func fail(gui bool, log *slog.Logger, msg string, err error) {
+	failWith(gui, log, msg, err.Error(), "")
+}
+
+// failWith reports a startup failure with an extra HTML detail block.
 //
 // In a windowed launch there is no console, so a dialog is the only channel; in
 // headless mode stderr already carries it. The window build has no message box
 // of its own, so it starts a browser on a generated page — crude, but it is the
-// one surface guaranteed to exist on a desktop machine.
-func fail(gui bool, log *slog.Logger, msg string, err error) {
-	log.Error(msg, "err", err)
+// one surface guaranteed to exist on a desktop machine. A config path that was
+// found gets an "open the folder" button so the user can fix the file in one
+// click instead of hunting for it.
+func failWith(gui bool, log *slog.Logger, msg, detail, configFile string) {
+	log.Error(msg, "detail", detail)
 	if !gui {
+		fmt.Fprintln(os.Stderr, msg)
+		if detail != "" {
+			fmt.Fprintln(os.Stderr, stripHTML(detail))
+		}
 		os.Exit(1)
 	}
+	folder := ""
+	if configFile != "" {
+		if dir, derr := filepath.Abs(filepath.Dir(configFile)); derr == nil {
+			folder = dir
+		}
+	}
+	openBtn := ""
+	if folder != "" {
+		openBtn = `<p><a style="display:inline-block;padding:8px 18px;border-radius:8px;background:#3b82f6;color:#fff;text-decoration:none" href="` +
+			html.EscapeString(fileURL(folder)) + `">打开配置所在文件夹</a></p>`
+	}
 	page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><title>鲸门 Whalegate</title>
-<body style="font:14px/1.7 system-ui;background:#0b1220;color:#e6eefc;padding:40px">
+<body style="font:14px/1.7 system-ui;background:#0b1220;color:#e6eefc;padding:40px;max-width:820px;margin:0 auto">
 <h2 style="color:#ff6b7a">启动失败 / start failed</h2>
-<p>%s</p><pre style="white-space:pre-wrap;color:#8aa2c4">%s</pre>
-<p style="color:#8aa2c4">检查 config.yaml 里的环境变量是否已设置，然后重新启动。</p>
-</body>`, html.EscapeString(msg), html.EscapeString(err.Error()))
+<p>%s</p><div style="color:#a8bcd8;line-height:1.9">%s</div>
+%s
+<p style="color:#8aa2c4">配置文件：<code>%s</code></p>
+<p style="color:#8aa2c4">改好后关掉这个页面，再双击 whalegate.exe 启动。</p>
+</body>`, html.EscapeString(msg), detail, openBtn, html.EscapeString(configFile))
 	path := filepath.Join(os.TempDir(), "whalegate-error.html")
 	if writeErr := os.WriteFile(path, []byte(page), 0o600); writeErr == nil {
 		openInBrowser(fileURL(path), log)
 	}
 	os.Exit(1)
+}
+
+// stripHTML is a last-resort plain-text rendering for the console channel.
+func stripHTML(s string) string {
+	s = strings.NewReplacer("</li>", "\n", "<code>", "", "</code>", "", "<ul>", "", "</ul>", "").Replace(s)
+	return s
 }
 
 func newLogger(level string) *slog.Logger {
