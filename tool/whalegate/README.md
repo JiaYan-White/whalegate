@@ -35,6 +35,15 @@ URL 命名空间，互不共享。
 - **控制台**：平台状态、登录管理、模型发现、请求日志、用量统计、本地 key 签发，
   全部在同一个本机页面完成。
 
+## 下载 Windows 版
+
+不想装 Go 的话直接用发行版：从仓库的 [Releases](https://github.com/JiaYan-White/whategate/releases)
+下载 `whalegate.exe`（或 `whalegate-<版本>-windows-amd64.exe`），放到一个空目录，
+把 `config.example.yaml` 复制成 `config.yaml` 并填好平台 key，双击即可。
+
+sha256 由 `make release` 旁边的校验信息给出；更新版本后以 Release 页的摘要为准。
+验证解压/下载来的二进制只应在隔离目录里做，别在当前目录直接运行陌生脚本。
+
 ## 快速开始
 
 需要 Go 1.27+。Windows 上额外支持 WebView2 窗口；其它平台用 `-headless`。
