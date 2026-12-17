@@ -16,7 +16,7 @@ import (
 
 // Version is set at build time (-ldflags "-X whalegate/internal/gateway.Version=...").
 // The console shows it so a user can tell which build they are running.
-var Version = "0.4.1"
+var Version = "0.4.2"
 
 // buildWebAdapter builds an adapter for a recipe-driven web platform.
 //
