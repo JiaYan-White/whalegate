@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"whalegate/internal/testutil"
 )
 
 // A forgotten `export NVIDIA_API_KEY` used to show up only as "account needs
@@ -12,7 +14,7 @@ import (
 func TestLoadReportsMissingEnvVar(t *testing.T) {
 	os.Unsetenv("WHALEGATE_TEST_MISSING_KEY")
 	os.Unsetenv("WHALEGATE_TEST_OTHER_KEY")
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	path := filepath.Join(dir, "config.yaml")
 	body := `
 listen: 127.0.0.1:0
@@ -55,7 +57,7 @@ platforms:
 // When the variable is present the reason must stay clean.
 func TestLoadNoEnvHintWhenSet(t *testing.T) {
 	t.Setenv("WHALEGATE_TEST_PRESENT_KEY", "sk-x")
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	path := filepath.Join(dir, "config.yaml")
 	body := `
 platforms:

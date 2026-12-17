@@ -84,3 +84,20 @@ func TestAcquireSkipsCoolingAccounts(t *testing.T) {
 		t.Fatalf("acquire after warm = %+v", accts)
 	}
 }
+
+func TestAcquirePrunesExpiredCooldown(t *testing.T) {
+	p := poolOf("round_robin", config.Account{Label: "a", Weight: 1})
+	p.Cool("a", -time.Second) // already expired
+	if accts := p.Acquire(); len(accts) != 1 {
+		t.Fatalf("acquire after expiry = %+v", accts)
+	}
+	p.mu.Lock()
+	_, kept := p.cooldown["a"]
+	p.mu.Unlock()
+	if kept {
+		t.Fatal("expired cooldown entry was not pruned")
+	}
+	if !p.Ready() {
+		t.Fatal("pool should be ready once the expired cooldown is pruned")
+	}
+}

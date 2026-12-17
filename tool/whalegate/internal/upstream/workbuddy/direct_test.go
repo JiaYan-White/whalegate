@@ -13,6 +13,7 @@ import (
 
 	"whalegate/internal/ir"
 	"whalegate/internal/session"
+	"whalegate/internal/testutil"
 	"whalegate/internal/upstream"
 )
 
@@ -21,7 +22,7 @@ import (
 // particular ciphertext shape is used.
 func newTestVault(t *testing.T) *session.Vault {
 	t.Helper()
-	v, err := session.OpenVault(newTempDir(t), session.NewSealer())
+	v, err := session.OpenVault(testutil.TempDir(t), session.NewSealer())
 	if err != nil {
 		t.Fatalf("open vault: %v", err)
 	}

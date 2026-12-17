@@ -89,6 +89,12 @@ type compressWriter struct {
 
 func (c *compressWriter) Header() http.Header { return c.ResponseWriter.Header() }
 
+// Unwrap exposes the wrapped writer. Error envelopes and the request recorder
+// walk the chain with Unwrap() to reach *statusWriter; without this the walk
+// stops at the gzip layer and every non-streaming error is written in the
+// wrong protocol's envelope (an Anthropic client would get a Responses error).
+func (c *compressWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
 // decide runs once, when the status is known, and may still be revised by the
 // content type set just before WriteHeader.
 func (c *compressWriter) decide() {

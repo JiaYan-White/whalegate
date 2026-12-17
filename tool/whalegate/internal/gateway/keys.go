@@ -90,11 +90,16 @@ func (c *console) saveKey(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Platform = strings.TrimSpace(req.Platform)
 	req.Account = strings.TrimSpace(req.Account)
-	req.APIKey = strings.TrimSpace(req.APIKey)
-	if req.APIKey == "" {
+	key, err := pasteKey(req.APIKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "api_key 无效："+err.Error())
+		return
+	}
+	if key == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "api_key 不能为空")
 		return
 	}
+	req.APIKey = key
 	route := c.srv.byName[req.Platform]
 	if route == nil {
 		writeError(w, http.StatusNotFound, "unknown_platform", "没有名为 "+req.Platform+" 的平台")

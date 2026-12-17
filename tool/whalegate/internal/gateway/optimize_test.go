@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"whalegate/internal/config"
+	"whalegate/internal/testutil"
 )
 
 func TestRateLimiterTokenBucket(t *testing.T) {
@@ -386,7 +387,7 @@ func TestStreamFirstByteTimeout(t *testing.T) {
 func TestUsageStatsPersistAcrossRestart(t *testing.T) {
 	up := keyedUpstream(t, "SECRET")
 	defer up.Close()
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	cfg := baseConfig(config.Platform{
 		Name: "p", Type: "openai_chat", BaseURL: up.URL,
 		Keys: []string{"LOCAL"}, Models: []string{"m"},

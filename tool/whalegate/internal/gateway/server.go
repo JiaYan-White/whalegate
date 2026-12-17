@@ -55,6 +55,9 @@ type Server struct {
 	logbuf *logbuf.Buffer
 	// reqlog keeps recent proxied requests for the console's request table.
 	reqlog *requestLog
+	// reqLog persists finished requests to <session_dir>/requests.jsonl. Nil
+	// when the data directory is unknown.
+	reqLog *requestLogFile
 	// tokens holds client keys issued from the console. It is consulted on every
 	// request, so adding or removing one takes effect without a restart. nil when
 	// the store could not be opened, in which case config keys still work.
@@ -184,6 +187,7 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		version:   version,
 	}
 	s.console = newConsole(s)
+	s.reqLog = newRequestLogFile(cfg.SessionDir)
 	aliases, err := compileModelMap(cfg.ModelMap, "model_map")
 	if err != nil {
 		return nil, fmt.Errorf("gateway: %w", err)
@@ -463,8 +467,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 	}
 	if id := s.tokens.idFor(route.cfg.Name, bearerToken(r)); id != "" {
 		r = r.WithContext(withTokenID(r.Context(), id))
-		if !s.reserveFor(w, r, id) {
-			return
+		// Generation handlers resolve their route first and reserve there (a
+		// request refused for an unknown model must not spend the key's daily
+		// allowance). Everything else in this switch talks to an upstream right
+		// away, so it is charged here.
+		if !isGenerationPath(path) {
+			if !s.reserveFor(w, r, id) {
+				return
+			}
 		}
 	}
 	switch {
@@ -493,6 +503,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 	}
 }
 
+// isGenerationPath reports whether path is served by a handler that resolves
+// its own candidate routes (and therefore reserves the key budget itself).
+func isGenerationPath(path string) bool {
+	return path == "/v1/responses" ||
+		path == "/v1/messages" ||
+		path == "/v1/chat/completions"
+}
+
 func tgtForRoute(route *platformRoute) *routeTarget {
 	return &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}}
 }
@@ -516,7 +534,6 @@ func (s *Server) finishDispatch(rr *reqRec, sw *statusWriter, start time.Time) {
 		s.stats.Record(out)
 	}
 	s.appendRequestRecord(out)
-	s.trimRequestLog()
 }
 
 // authenticate checks the bearer token (or x-api-key) against the keys the

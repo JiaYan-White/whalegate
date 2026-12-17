@@ -44,8 +44,13 @@ func (p *Pool) Acquire() []config.Account {
 	p.mu.Lock()
 	now := time.Now()
 	for _, a := range p.accounts {
-		if until, ok := p.cooldown[a.Label]; ok && now.Before(until) {
-			continue
+		if until, ok := p.cooldown[a.Label]; ok {
+			if now.Before(until) {
+				continue
+			}
+			// The window has passed: drop the entry so Ready() and the route
+			// statistics stop reporting an account that is fine again.
+			delete(p.cooldown, a.Label)
 		}
 		healthy = append(healthy, a)
 	}

@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -537,11 +538,25 @@ func (c *Config) normalize() error {
 				p.Accounts = []Account{{Label: "unconfigured"}}
 			}
 		}
+		labels := map[string]bool{}
 		for j := range p.Accounts {
 			a := &p.Accounts[j]
+			// The label is the vault key, and the vault sanitises names (path
+			// separators, punctuation) before it touches the filesystem. A label
+			// like " main" would then look saved to one lookup and missing to
+			// another, so it is trimmed here and constrained below: what the
+			// config reader sees is exactly what the vault stores.
+			a.Label = strings.TrimSpace(a.Label)
 			if a.Label == "" {
 				a.Label = fmt.Sprintf("acct%d", j+1)
 			}
+			if strings.ContainsAny(a.Label, "/\\:*?\"<>|") || strings.ContainsFunc(a.Label, unicode.IsSpace) || strings.ContainsFunc(a.Label, unicode.IsControl) {
+				return fmt.Errorf("config: platform %q account label %q must not contain spaces, slashes or other special characters", p.Name, a.Label)
+			}
+			if labels[a.Label] {
+				return fmt.Errorf("config: platform %q has two accounts labelled %q; labels identify the vault entry, so they must be unique", p.Name, a.Label)
+			}
+			labels[a.Label] = true
 			// Web sessions may leave session_ref empty: the vault then falls
 			// back to a per-platform entry, which is what a single login
 			// produces. A missing login is reported at request time as "needs

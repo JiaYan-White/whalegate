@@ -52,6 +52,12 @@ const tokenFileVersion = 1
 // write per proxied request.
 const touchFlushDelay = 2 * time.Second
 
+// touchFlushMinGap is the least time between two timer-driven rewriting of the
+// file. Each rewrite serialises every token, so under a steady trickle of
+// requests the timer would otherwise fire every 2s forever; usage timestamps
+// tolerate a minute of staleness.
+const touchFlushMinGap = 30 * time.Second
+
 // errTokenNotFound reports a delete of an id the store does not hold.
 var errTokenNotFound = errors.New("gateway: token not found")
 
@@ -118,6 +124,8 @@ type tokenStore struct {
 	entries []tokenEntry
 	dirty   bool
 	timer   *time.Timer
+	// lastTouchFlush is when the timer last persisted touch updates.
+	lastTouchFlush time.Time
 
 	index atomic.Pointer[tokenIndex]
 }
@@ -334,9 +342,16 @@ func (ts *tokenStore) touch(id string) {
 		}
 		ts.entries[i].LastUsed = time.Now().UTC()
 		ts.dirty = true
-		if ts.timer == nil {
-			ts.timer = time.AfterFunc(touchFlushDelay, ts.flushQuiet)
+		if ts.timer != nil {
+			return
 		}
+		// Re-arming on every request would keep pushing the write forever. Hold
+		// the first timer until it fires, then wait out the minimum gap.
+		wait := touchFlushDelay
+		if gap := touchFlushMinGap - time.Since(ts.lastTouchFlush); gap > wait {
+			wait = gap
+		}
+		ts.timer = time.AfterFunc(wait, ts.flushQuiet)
 		return
 	}
 }
@@ -355,6 +370,7 @@ func (ts *tokenStore) flush() {
 		return
 	}
 	ts.dirty = false
+	ts.lastTouchFlush = time.Now()
 	if err := ts.writeLocked(); err != nil {
 		ts.log.Warn("token store flush failed", "err", err)
 	}
@@ -721,7 +737,11 @@ func (c *console) createToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	key := strings.TrimSpace(req.Key)
+	key, kerr := pasteKey(req.Key)
+	if kerr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "key 无效："+kerr.Error())
+		return
+	}
 	generated := false
 	if key == "" {
 		k, err := newLocalToken()

@@ -22,9 +22,25 @@ type platformLimitError struct {
 	Code       string
 	Message    string
 	RetryAfter time.Duration
+	// beforeUpstream marks a refusal made before the adapter was called (rpm,
+	// concurrency). Only those are refundable: one raised after an upstream
+	// error means a request really was sent.
+	beforeUpstream bool
 }
 
 func (e *platformLimitError) Error() string { return e.Message }
+
+// neverReachedUpstream reports whether err proves no candidate touched an
+// upstream (res is nil and the last error is a local refusal: rpm cap,
+// concurrency cap, no account in the pool). Such a turn can be refunded to the
+// client key's budget: the client will retry, and the retry must not pay twice.
+func neverReachedUpstream(res *upstream.Result, err error) bool {
+	if res != nil {
+		return false
+	}
+	var ple *platformLimitError
+	return errors.As(err, &ple) && ple.beforeUpstream
+}
 
 // rateLimiter is a small token bucket for a platform's rpm setting.
 type rateLimiter struct {
@@ -120,7 +136,8 @@ func (r *platformRoute) acquireSlot(ctx context.Context, stream bool) (func(), e
 		case sem <- struct{}{}:
 		default:
 			return nil, &platformLimitError{
-				Code: "platform_busy",
+				beforeUpstream: true,
+				Code:           "platform_busy",
 				Message: r.cfg.Name + " 的并发名额已满（" + kind + "上限 " +
 					itoa(cap(sem)) + "），请稍后重试",
 				RetryAfter: time.Second,
@@ -136,9 +153,10 @@ func (r *platformRoute) acquireSlot(ctx context.Context, stream bool) (func(), e
 		if ok, wait := r.limiter.allow(time.Now()); !ok {
 			releaseSem()
 			return nil, &platformLimitError{
-				Code:       "platform_rate_limited",
-				Message:    r.cfg.Name + " 达到每分钟请求上限（rpm=" + itoa(r.cfg.RPM) + "），请稍后重试",
-				RetryAfter: wait,
+				beforeUpstream: true,
+				Code:           "platform_rate_limited",
+				Message:        r.cfg.Name + " 达到每分钟请求上限（rpm=" + itoa(r.cfg.RPM) + "），请稍后重试",
+				RetryAfter:     wait,
 			}
 		}
 	}

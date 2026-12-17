@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"whalegate/internal/session"
+	"whalegate/internal/testutil"
 )
 
 // TestCookieCaptureFromRealBrowser is the proof that the whole login design
@@ -50,7 +51,7 @@ func TestCookieCaptureFromRealBrowser(t *testing.T) {
 	}
 	domain := host[:i]
 
-	vault, err := session.OpenVault(t.TempDir(), session.NewSealer())
+	vault, err := session.OpenVault(testutil.TempDir(t), session.NewSealer())
 	if err != nil {
 		t.Fatalf("vault: %v", err)
 	}
@@ -160,7 +161,7 @@ func TestManualCaptureSignal(t *testing.T) {
 	}
 	domain := host[:i]
 
-	vault, err := session.OpenVault(t.TempDir(), session.NewSealer())
+	vault, err := session.OpenVault(testutil.TempDir(t), session.NewSealer())
 	if err != nil {
 		t.Fatalf("vault: %v", err)
 	}

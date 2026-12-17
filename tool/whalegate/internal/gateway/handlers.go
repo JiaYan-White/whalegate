@@ -141,6 +141,11 @@ func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *rou
 	}
 	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("resp")
+	// The key's budget is charged only once a route exists; a refusal below
+	// (no account slot, no upstream contact) refunds it again.
+	if len(routes) > 0 && !s.reserveFor(w, r, tokenIDFrom(r.Context())) {
+		return
+	}
 	// Responses defaults to store: true; Codex explicitly sends false, in which
 	// case nothing is kept locally.
 	store := req.Store == nil || *req.Store
@@ -155,6 +160,10 @@ func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *rou
 		defer s.releaseRequestSlot()
 		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
 		if err != nil {
+			// A turn refused before any upstream call (every candidate already
+			// rate-limited) hands its reserved allowance back, so the client's
+			// retry does not drain the key's daily budget.
+			s.refundIfNeverSent(r.Context(), res, err)
 			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
@@ -308,6 +317,10 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, tg
 		defer s.releaseRequestSlot()
 		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
 		if err != nil {
+			// A turn refused before any upstream call (every candidate already
+			// rate-limited) hands its reserved allowance back, so the client's
+			// retry does not drain the key's daily budget.
+			s.refundIfNeverSent(r.Context(), res, err)
 			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
@@ -398,6 +411,10 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, tgt *rout
 		defer s.releaseRequestSlot()
 		res, used, err := s.completeAcross(r.Context(), tgt, routes, req)
 		if err != nil {
+			// A turn refused before any upstream call (every candidate already
+			// rate-limited) hands its reserved allowance back, so the client's
+			// retry does not drain the key's daily budget.
+			s.refundIfNeverSent(r.Context(), res, err)
 			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
@@ -449,6 +466,18 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, tgt *rout
 	}
 	_ = enc.Write(&ir.Event{Type: ir.EventCompleted, Finish: res.Finish, Usage: res.Usage})
 	flush()
+}
+
+// refundIfNeverSent gives back the client key's request allowance when the
+// turn failed without a single call reaching an upstream (every candidate was
+// refused locally by its rpm cap). The client will retry; charging that retry
+// would let a handful of rate-limited candidates drain a daily allowance.
+func (s *Server) refundIfNeverSent(ctx context.Context, res *upstream.Result, err error) {
+	id := tokenIDFrom(ctx)
+	if s.keyUsage == nil || id == "" || !neverReachedUpstream(res, err) {
+		return
+	}
+	s.keyUsage.refundRequest(id)
 }
 
 // autoCanTryNext reports whether an error from one platform means the auto
@@ -516,6 +545,7 @@ func (s *Server) streamAcross(ctx context.Context, tgt *routeTarget, routes []*p
 			route.recordFailure(err)
 		}
 		if emitted || ctx.Err() != nil || len(routes) == 1 || !autoCanTryNext(tgt, err) {
+			s.refundIfNeverSent(ctx, nil, err)
 			return res, route, err
 		}
 		s.log.Warn("auto route failed, trying next platform",
@@ -524,6 +554,7 @@ func (s *Server) streamAcross(ctx context.Context, tgt *routeTarget, routes []*p
 	if lastErr == nil {
 		lastErr = errors.New("no routes available")
 	}
+	s.refundIfNeverSent(ctx, nil, lastErr)
 	return nil, lastRoute, lastErr
 }
 
@@ -627,6 +658,7 @@ func (s *Server) completeAcross(ctx context.Context, tgt *routeTarget, routes []
 			route.recordFailure(err)
 		}
 		if ctx.Err() != nil || len(routes) == 1 || !autoCanTryNext(tgt, err) {
+			s.refundIfNeverSent(ctx, nil, err)
 			return nil, route, err
 		}
 		s.log.Warn("auto route failed, trying next platform",
@@ -635,6 +667,7 @@ func (s *Server) completeAcross(ctx context.Context, tgt *routeTarget, routes []
 	if lastErr == nil {
 		lastErr = errors.New("no routes available")
 	}
+	s.refundIfNeverSent(ctx, nil, lastErr)
 	return nil, lastRoute, lastErr
 }
 

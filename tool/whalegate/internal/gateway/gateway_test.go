@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"whalegate/internal/config"
+	"whalegate/internal/testutil"
 )
 
 // fakeResponsesUpstream emits a Responses-style SSE stream: one assistant
@@ -88,7 +89,7 @@ func newTestServer(t *testing.T, cfg *config.Config) *Server {
 	// Keep the encrypted store inside the test's temp dir: a key-gated platform
 	// now opens a vault, and the default location is the real user config dir.
 	if cfg.SessionDir == "" {
-		cfg.SessionDir = t.TempDir()
+		cfg.SessionDir = testutil.TempDir(t)
 	}
 	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
 	if err != nil {

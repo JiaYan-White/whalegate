@@ -6,11 +6,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"whalegate/internal/testutil"
 )
 
 func openTestVault(t *testing.T) *Vault {
 	t.Helper()
-	v, err := OpenVault(t.TempDir(), NewSealer())
+	v, err := OpenVault(testutil.TempDir(t), NewSealer())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)
 	}
@@ -59,7 +61,7 @@ func TestSecretRoundTrip(t *testing.T) {
 }
 
 func TestSecretSurvivesReopen(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)
@@ -81,7 +83,7 @@ func TestSecretFileIsNotPlaintext(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("DPAPI is Windows-only; the non-Windows sealer is a documented plaintext fallback")
 	}
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)
@@ -104,7 +106,7 @@ func TestSecretFileMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX mode bits are not meaningful on Windows")
 	}
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)
@@ -166,7 +168,7 @@ func TestListSecretsMissingFileIsEmpty(t *testing.T) {
 }
 
 func TestSecretPlatformNameIsSanitized(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
 		t.Fatalf("OpenVault: %v", err)

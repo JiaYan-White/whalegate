@@ -4,7 +4,53 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"whalegate/internal/testutil"
 )
+
+func TestLoadNormalizesAndValidatesAccountLabels(t *testing.T) {
+	base := `platforms:
+  - name: p
+    type: openai_chat
+    base_url: https://example.invalid/v1
+    keys: [local]
+`
+	write := func(t *testing.T, accounts string) (*Config, error) {
+		t.Helper()
+		path := filepath.Join(testutil.TempDir(t), "config.yaml")
+		if err := os.WriteFile(path, []byte(base+accounts), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	_, err := write(t, `    accounts:
+      - label: "  main  "
+        api_key: k
+`)
+	if err != nil {
+		t.Fatalf("surrounding blanks should be trimmed, got %v", err)
+	}
+	for name, accounts := range map[string]string{
+		"slash": `    accounts:
+      - label: ../escape
+        api_key: k
+`,
+		"inner space": `    accounts:
+      - label: "my account"
+        api_key: k
+`,
+		"duplicate": `    accounts:
+      - label: a
+        api_key: k
+      - label: a
+        api_key: k2
+`,
+	} {
+		if _, err := write(t, accounts); err == nil {
+			t.Errorf("%s: Load() accepted an invalid account label", name)
+		}
+	}
+}
 
 func TestLoadRejectsNegativeLimits(t *testing.T) {
 	base := `listen: 127.0.0.1:0
@@ -22,7 +68,7 @@ platforms:
 		"platform timeout":        "platforms:\n  - name: p\n    type: openai_chat\n    base_url: https://example.invalid/v1\n    keys: [local]\n    api_key: k\n    timeout: -5s\n",
 		"account weight":          "platforms:\n  - name: p\n    type: openai_chat\n    base_url: https://example.invalid/v1\n    keys: [local]\n    accounts:\n      - label: a\n        api_key: k\n        weight: -2\n",
 	} {
-		path := filepath.Join(t.TempDir(), "config.yaml")
+		path := filepath.Join(testutil.TempDir(t), "config.yaml")
 		data := base
 		if name == "platform timeout" {
 			// The timeout case replaces the whole platforms block.
@@ -40,7 +86,7 @@ platforms:
 }
 
 func TestLoadAppliesLimitDefaults(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	path := filepath.Join(testutil.TempDir(t), "config.yaml")
 	data := `platforms:
   - name: p
     type: openai_chat
@@ -83,7 +129,7 @@ func TestLoadMarksMissingAPIKeyPlatformsDisabled(t *testing.T) {
 			}
 		})
 	}
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	path := filepath.Join(testutil.TempDir(t), "config.yaml")
 	data := `listen: 127.0.0.1:0
 platforms:
   - name: ready

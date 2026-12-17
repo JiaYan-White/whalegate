@@ -67,6 +67,17 @@ func (s *Server) buildAuto() *autoRoute {
 	return a
 }
 
+// autoTarget is the dispatch target for /auto/v1. A nil route list (no
+// auto section) still marks the request as auto, so targetRoutes answers it
+// with a clear "auto is not enabled" instead of an empty candidate list.
+func (s *Server) autoTarget() *routeTarget {
+	tgt := &routeTarget{auto: true, label: "auto"}
+	if s.auto != nil {
+		tgt.routes = s.auto.routes
+	}
+	return tgt
+}
+
 // plainKeys returns the auto route's configured local keys for the console.
 // They are local access tokens, not upstream credentials, so like platform
 // client keys they may be shown to the local page.
@@ -371,12 +382,9 @@ func (s *Server) dispatchAuto(w http.ResponseWriter, r *http.Request, path strin
 	if s.tokens != nil {
 		if id := s.tokens.idFor("auto", bearerToken(r)); id != "" {
 			r = r.WithContext(withTokenID(r.Context(), id))
-			if !s.reserveFor(w, r, id) {
-				return
-			}
 		}
 	}
-	tgt := &routeTarget{auto: true, label: "auto", routes: s.auto.routes}
+	tgt := s.autoTarget()
 	switch {
 	case path == "/v1/models" && r.Method == http.MethodGet:
 		s.handleAutoModels(w, r)

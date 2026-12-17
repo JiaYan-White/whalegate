@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -150,6 +149,27 @@ func (u *keyUsageStore) reserve(id string, lim *tokenLimits, now time.Time) (tim
 	v.minRequests++
 	v.lastUsed = now
 	return 0, nil
+}
+
+// refundRequest takes back the request one reserve() charged, for a request
+// that in the end never reached an upstream (every candidate was already
+// rate-limited, so the next attempt is a client retry, not another call).
+func (u *keyUsageStore) refundRequest(id string) {
+	if u == nil || id == "" {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	v := u.byID[id]
+	if v == nil {
+		return
+	}
+	if v.requests > 0 {
+		v.requests--
+	}
+	if v.minRequests > 0 {
+		v.minRequests--
+	}
 }
 
 // chargeTokens adds a completed turn's token count to the key's budgets.
@@ -536,76 +556,17 @@ func (c *console) handleLogDownload(w http.ResponseWriter, r *http.Request) {
 // trimmed to reqLogKeepLines once it outgrows reqLogMaxBytes. Records carry only
 // a key hint, never a key.
 
-const (
-	reqLogFileName  = "requests.jsonl"
-	reqLogMaxBytes  = 8 << 20
-	reqLogKeepLines = 20000
-)
-
-// reqLogFile returns the persisted request-log path, "" when the data dir is
-// not known yet.
-func (s *Server) reqLogFile() string {
-	dir := s.cfg.SessionDir
-	if dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, reqLogFileName)
-}
-
 // appendRequestRecord appends one finished request to the persisted log.
 func (s *Server) appendRequestRecord(rec RequestRecord) {
-	path := s.reqLogFile()
-	if path == "" {
-		return
-	}
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return
-	}
-	data = append(data, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return
-	}
-	_, _ = f.Write(data)
-	_ = f.Close()
-}
-
-// trimRequestLog rewrites the file keeping the newest records once it is too
-// large. It runs after an append, so a crash leaves either the old or the new
-// file, never a half-written one (temp + rename).
-func (s *Server) trimRequestLog() {
-	path := s.reqLogFile()
-	if path == "" {
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.Size() < reqLogMaxBytes {
-		return
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-	if len(lines) <= reqLogKeepLines {
-		return
-	}
-	lines = lines[len(lines)-reqLogKeepLines:]
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
+	s.reqLog.append(rec)
 }
 
 // readRequestLog returns the last n persisted records, oldest first.
 func (s *Server) readRequestLog(n int) []RequestRecord {
-	path := s.reqLogFile()
-	if path == "" {
+	if s.reqLog == nil {
 		return nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(s.reqLog.path)
 	if err != nil {
 		return nil
 	}

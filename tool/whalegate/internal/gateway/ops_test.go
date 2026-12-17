@@ -250,3 +250,40 @@ func TestOrderByQuality(t *testing.T) {
 		t.Fatalf("not redacted: %s", redacted)
 	}
 }
+
+// A quota is charged only for work that a client's retry will not repeat:
+// a platform rate-limit (refused locally, no upstream call) leaves the key's
+// allowance untouched, so a blocked retry loop cannot drain a daily budget.
+func TestRateLimitedTurnDoesNotChargeKey(t *testing.T) {
+	s := newTestServer(t, tokenTestConfig())
+	created := createToken(t, s, `{"platform":"alpha","key":"wg-refund-key","limits":{"daily_requests":5}}`)
+
+	s.byName["alpha"].cfg.RPM = 1
+	// The bucket starts with a burst, so drain it first: the next call is refused.
+	s.byName["alpha"].limiter = newRateLimiter(1)
+	for i := 0; i < 5; i++ {
+		if ok, _ := s.byName["alpha"].limiter.allow(time.Now()); !ok {
+			break
+		}
+	}
+
+	// The platform's own cap refuses before any upstream call.
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/p/alpha/v1/responses", strings.NewReader(`{"model":"m1"}`))
+	r.Header.Set("Authorization", "Bearer "+created.Key)
+	r.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("platform rate limit should answer 429, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	s.keyUsage.mu.Lock()
+	used := 0
+	if v := s.keyUsage.byID[created.ID]; v != nil {
+		used = v.requests
+	}
+	s.keyUsage.mu.Unlock()
+	if used != 0 {
+		t.Fatalf("a locally refused turn charged %d against the key, want 0", used)
+	}
+}

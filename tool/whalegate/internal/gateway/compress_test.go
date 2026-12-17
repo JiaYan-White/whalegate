@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"whalegate/internal/config"
 )
 
 func gzipHandler(body, ct string) http.Handler {
@@ -77,5 +79,42 @@ func TestCompressionKeepsAlreadyEncodedBodies(t *testing.T) {
 	h.ServeHTTP(rec, r)
 	if rec.Header().Get("Content-Encoding") != "br" || rec.Body.String() != "encoded" {
 		t.Fatalf("already-encoded body was re-wrapped: %v %q", rec.Header(), rec.Body.String())
+	}
+}
+
+// A non-streaming Anthropic request goes through the compression wrapper. The
+// error envelope is chosen by walking Unwrap() to the dispatch writer, so the
+// wrapper must expose its inner writer or every /v1/messages error comes back
+// as a Responses envelope and an Anthropic SDK reports "missing error.type".
+func TestCompressionKeepsAnthropicErrorEnvelope(t *testing.T) {
+	cfg := baseConfig(config.Platform{
+		Name: "cl", Type: "anthropic", BaseURL: "https://example.invalid",
+		Keys:     []string{"LOCAL"},
+		Accounts: []config.Account{{Label: "main", APIKey: "AK"}},
+	})
+	s := newTestServer(t, cfg)
+	// Keep the wrapper: with compression in play every non-streaming
+	// /v1/messages response (errors included) is written through it.
+	inner := s.Handler()
+
+	r := httptest.NewRequest(http.MethodPost, "/p/cl/v1/messages", strings.NewReader(`{"model":"m","max_tokens":8,"messages":[]}`))
+	r.Header.Set("Authorization", "Bearer WRONG")
+	r.Header.Set("Accept-Encoding", "gzip")
+	r.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	withCompression(inner).ServeHTTP(rec, r)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.Bytes()
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(rec.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(zr)
+	}
+	if !strings.Contains(string(body), `"type":"error"`) || !strings.Contains(string(body), `"authentication_error"`) {
+		t.Fatalf("want an anthropic error envelope, got %s", body)
 	}
 }

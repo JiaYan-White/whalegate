@@ -5,12 +5,14 @@ package gateway
 import (
 	"testing"
 	"time"
+
+	"whalegate/internal/testutil"
 )
 
 // The instance lock must exclude a second holder and be released when the
 // holder releases it, which is the whole point of the desktop guard.
 func TestInstanceLockExcludesSecondHolder(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	first, err := acquireInstanceLock(dir)
 	if err != nil {
 		t.Fatalf("first lock: %v", err)
@@ -37,7 +39,7 @@ func TestInstanceLockExcludesSecondHolder(t *testing.T) {
 
 // A stale file (no live owner) never blocks a launch.
 func TestInstanceLockIgnoresStaleFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	lock, err := acquireInstanceLock(dir)
 	if err != nil {
 		t.Fatal(err)

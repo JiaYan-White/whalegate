@@ -7,11 +7,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"whalegate/internal/testutil"
 )
 
 func testVault(t *testing.T) *Vault {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	v, err := OpenVault(dir, NewSealer())
 	if err != nil {
 		t.Fatalf("open vault: %v", err)

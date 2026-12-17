@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"whalegate/internal/config"
+	"whalegate/internal/testutil"
 )
 
 // tokenTestConfig is two key-gated platforms that answer /v1/models from the
@@ -256,7 +257,7 @@ func TestGlobalConfigTokenIsListedAndProtected(t *testing.T) {
 }
 
 func TestTokenStoreSurvivesRestart(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 
 	cfg1 := tokenTestConfig()
 	cfg1.SessionDir = dir
@@ -301,7 +302,7 @@ func TestTokenStoreSurvivesRestart(t *testing.T) {
 // same name. Write on top of a leftover that cannot be opened and confirm the
 // store still saves.
 func TestTokenStoreIgnoresAStaleTempLeftover(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	cfg := tokenTestConfig()
 	cfg.SessionDir = dir
 	s := newTestServer(t, cfg)
@@ -408,7 +409,7 @@ func TestTokenRequestErrors(t *testing.T) {
 // overwritten: the config keys keep working and the broken file is left for the
 // user to inspect.
 func TestCorruptTokenStoreIsReportedNotSilentlyReset(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	path := filepath.Join(dir, "tokens.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
