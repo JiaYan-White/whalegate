@@ -163,8 +163,12 @@ headers:
 限制：直连模式按标准 Chat Completions 转发 tools，上游返回的
 `reasoning_content` 会转成推理增量；是否接受 tools 取决于账号和模型。ACP 模式
 由 WorkBuddy 自己运行工具，不转发客户端 tools，多轮上下文会被压成一条 prompt。
-OAuth/直连与 ACP 两条路径都按公开客户端协议实现并用 mock 服务覆盖，尚未在真实
-账号上做端到端验证；平台改版也可能让协议失效。
+OAuth/直连路径已在真实账号上跑通；协议是按公开客户端行为实现并用 mock 服务
+覆盖，平台改版仍可能让协议失效。
+
+> 一条 refresh token 链只能由一个进程使用。如果同时运行本网关和另一套独立的
+> WorkBuddy 反代（例如 `tmpwb`），它们必须用各自的账号登录；共享同一条链会互相
+> 把对方踢下线。本网关不会复制、导出或轮换已登录账号的 OAuth 令牌链。
 
 ## 聚合路由 auto
 
@@ -179,10 +183,38 @@ OAuth/直连与 ACP 两条路径都按公开客户端协议实现并用 mock 服
 - auto 有自己的本地 key：平台 key 打不开 `/auto/v1`，auto 令牌也打不开单平台
   路由（全局令牌两者都可用）。
 
+### 模型别名与能力
+
+```yaml
+model_map:                 # 全局：客户端模型名 → 上游模型名
+  gpt-4o: moonshotai/kimi-k3.1-pro
+  claude-sonnet: anthropic/claude-sonnet-4   # 平台名/模型：auto 固定到该平台
+platforms:
+  - name: nvidia
+    model_map:             # 平台自己的表优先于全局表
+      kim: moonshotai/kimi-k3.1-pro
+    model_capabilities:    # 可选；声明后 auto 会跳过不支持该请求的平台
+      moonshotai/kimi-k3.1-pro: { vision: false, tools: true, reasoning: true }
+auto:
+  enabled: true
+  strategy: failover
+  weighted: true           # 未设置时：failover 打开、round_robin 关闭
+```
+
+别名可以链式（最多 8 跳），成环时保持原名不动。`model_capabilities` 是建议性的：
+只有当某个平台明确声明「不支持」时才会被跳过，未知模型永远不被过滤。
+
+`weighted` 打开后，auto 按实测质量排序：首字节耗时（EWMA）、错误率、冷却状态和
+账号可用性；24 小时没有样本的路由重新从零计分。
+
 ## 配置
 
 - `config.example.yaml`：干净模板，适合入门。
 - `config.yaml`：你自己的本地配置，不要提交到公开仓库（`.gitignore` 已排除）。
+
+同一个 `config.yaml` 同时只运行一个网关实例：锁文件 `whalegate.lock` 由系统文件锁
+持有，进程退出或崩溃即自动释放。重复双击 exe 会直接打开已在运行的那个控制台，
+不会悄悄抢一个备用端口、也不会让两个进程争用同一份 vault 和登录令牌。
 
 上游真 key 走环境变量，配置文件不落明文：
 
@@ -218,6 +250,17 @@ platforms:
 - 首字节超时默认 60s，超时后取消上游连接并视为可重试错误。
 - 健康冷却优先遵从上游 `Retry-After`，冷却中的平台在 auto 排序里靠后。
 - 用量按天累计到 `<session_dir>/usage.json`，保留 120 天。
+- `proxy`（顶层）或平台级 `proxy`：`http://127.0.0.1:7890`、`socks5://…`，
+  平台自己的优先；走代理时 TLS 指纹不变。
+- `accounts[].daily_quota`：该账号每天最多服务多少次请求（0 = 不限）。用完后
+  账号轮转跳过它，换下一个账号；所有账号都满时仍会尝试，不会让平台提前下线。
+
+### 本地 key 的额度与生命周期
+
+控制台签发的每个 key 可以单独设置：`rpm`、`tpm`、`daily_requests`、
+`daily_tokens`（0 = 不限）、有效期天数、停用/启用。超限返回 `429 +
+Retry-After`，config.yaml 里的 key 永远不限。计数在内存里，重启后从零开始。
+`POST /api/tokens/revoke-all`（控制台令牌页「全部停用」）一键停用所有控制台 key。
 
 ## 控制台
 
@@ -227,8 +270,8 @@ platforms:
 | --- | --- |
 | 开始使用 | 平台状态、客户端配置生成、真实请求测试 |
 | 平台与账号 | 接入地址、凭据来源、账号池、本地 key、模型、限制、健康状态、网页登录 |
-| 运行监控 | 最近请求、持久化用量、服务日志 |
-| 设置与令牌 | 本地 key 签发/复制/删除、运行信息、全局并发、聚合路由状态 |
+| 运行监控 | 最近请求（可含重启前的持久化历史）、持久化用量、服务日志 |
+| 设置与令牌 | 本地 key 签发/复制/停用/额度/有效期、模型别名表、运行信息、全局并发、聚合路由状态 |
 
 三条约定：
 
@@ -237,6 +280,21 @@ platforms:
   使用；一旦存在该平台的令牌或全局令牌，就必须出示。
 - 页面每 4 秒轮询 `/api/state`，只重绘签名变化的区域；新签发的令牌明文只在
   创建响应里出现一次。
+
+账号统计：平台卡片会显示本进程内每个账号的请求数、失败数、输入/输出 token、
+今日配额用量和最近一次错误，方便判断是哪把 key 在出问题。
+
+运维接口（都只在 loopback 上）：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/metrics` | Prometheus 文本格式：服务状态、各平台最近请求数、并发流、首字节 EWMA、错误率、今日 token |
+| `GET /api/diag` | 诊断包 JSON：版本、平台配置（密钥、URL 参数已打码）、健康状态、最近日志 |
+| `GET /api/logs/download` | 下载运行日志（密钥已打码） |
+| `GET /api/requests?source=persisted` | 读取 `<session_dir>/requests.jsonl` 里重启前的请求记录 |
+
+请求日志持久化在 `<session_dir>/requests.jsonl`（每行一条 JSON，0600），超过
+8 MiB 时自动裁剪到最近 2 万条。
 
 安全边界：
 
@@ -259,6 +317,8 @@ platforms:
   每平台上限。
 - **内存**：默认设置 `GOMEMLIMIT=220MiB`，长期挂机不涨。
 - **端口占用**：窗口模式自动换端口；服务模式按配置报错。
+- **自动排序**：auto 按每条路由的首字节 EWMA 和错误率打分（`weighted`），
+  错误率过半的路由退到队尾半开试探，冷却中的路由只作为最后手段。
 
 ## 开发
 

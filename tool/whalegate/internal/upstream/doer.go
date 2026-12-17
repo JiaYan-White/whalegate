@@ -118,11 +118,22 @@ func (e *UpstreamError) Unwrap() error { return e.Err }
 // NewClient builds a fingerprint-impersonating client for the given profile
 // name. An unknown or empty name falls back to Chrome_133.
 func NewClient(profile string, timeout time.Duration) (HTTPDoer, error) {
+	return NewClientWithProxy(profile, timeout, "")
+}
+
+// NewClientWithProxy is NewClient through a proxy URL (http, https or socks5,
+// e.g. "http://127.0.0.1:7890"). An empty URL is a direct connection. A proxy
+// is needed where the upstream is unreachable without one; the TLS
+// fingerprint is preserved (the tunnel carries the same ClientHello).
+func NewClientWithProxy(profile string, timeout time.Duration, proxyURL string) (HTTPDoer, error) {
 	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(lookupProfile(profile)),
 		tlsclient.WithTimeoutMilliseconds(int(timeout.Milliseconds())),
 		tlsclient.WithDisableHttp3(),
 		tlsclient.WithCatchPanics(),
+	}
+	if proxyURL = strings.TrimSpace(proxyURL); proxyURL != "" {
+		opts = append(opts, tlsclient.WithProxyUrl(proxyURL))
 	}
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
 }

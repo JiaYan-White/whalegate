@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
@@ -62,20 +61,9 @@ func (s *Server) targetRoutes(tgt *routeTarget, req *ir.Request) ([]*platformRou
 // handleModels returns the platform's model list: configured models if any,
 // otherwise whatever the upstream reports (best effort).
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, route *platformRoute) {
-	models := route.cfg.Models
-	if len(models) == 0 {
-		accts := route.pool.Acquire()
-		if len(accts) > 0 {
-			if ids, err := route.adapter.Models(r.Context(), s.credentialFor(route, accts[0])); err == nil {
-				models = ids
-				if s.models != nil {
-					s.models.set(route.cfg.Name, normalizeModelIDs(ids), nil)
-				}
-			} else {
-				s.log.Warn("models: upstream list failed", "platform", route.cfg.Name, "err", err)
-			}
-		}
-	}
+	// Cache with stale-while-revalidate: a catalog endpoint must not be on the
+	// critical path of every /v1/models call (SDKs poll it constantly).
+	models := s.modelsForRoute(route)
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
 		out = append(out, map[string]any{
@@ -116,23 +104,48 @@ func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *rou
 	if !ok {
 		return
 	}
+	s.dumpClientBody(r, body)
+	// Expand previous_response_id into the full conversation: upstreams do not
+	// share our local response ids, so the state must be replayed here.
+	body, pinPlatform, err := s.applyPreviousResponse(body)
+	if err != nil {
+		s.writeTargetError(w, err)
+		return
+	}
 	req, err := responses.DecodeRequest(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	req.RawBody = body
-	if os.Getenv("WHALEGATE_DUMP_CLIENT") != "" {
-		_ = os.WriteFile(os.Getenv("WHALEGATE_DUMP_CLIENT"), body, 0o644)
+	if req.Background != nil && *req.Background {
+		// Explicit, actionable refusal instead of forwarding a flag an upstream
+		// may silently ignore (leaving the client polling an id we never made).
+		writeError(w, http.StatusBadRequest, "background_not_supported",
+			"background mode is not supported; send a normal (streaming) request")
+		return
 	}
-	reqRecFrom(r.Context()).setModel(req.Model)
+	req.RawBody = body
+	s.noteModel(r, tgt, req)
 	routes, err := s.targetRoutes(tgt, req)
 	if err != nil {
 		s.writeTargetError(w, err)
 		return
 	}
+	if pinPlatform != "" {
+		for _, candidate := range routes {
+			if candidate.cfg.Name == pinPlatform {
+				routes = []*platformRoute{candidate}
+				break
+			}
+		}
+	}
 	reqRecFrom(r.Context()).setModel(req.Model)
 	id := newID("resp")
+	// Responses defaults to store: true; Codex explicitly sends false, in which
+	// case nothing is kept locally.
+	store := req.Store == nil || *req.Store
+	reqItems := requestItemsForStorage(body)
+	metadata := metadataForStorage(body)
 
 	if !req.Stream {
 		if !s.acquireRequestSlot(r.Context()) {
@@ -145,7 +158,13 @@ func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *rou
 			s.writeUpstreamError(w, routeLabel(used, tgt.fallbackLabel()), err)
 			return
 		}
-		writeJSON(w, http.StatusOK, responses.ResponseFromItems(id, req.Model, res.Items, res.Usage, "completed"))
+		out := responses.ItemsFromIR(res.Items)
+		if store {
+			s.saveTurn(id, req.Model, routeLabel(used, tgt.fallbackLabel()), req.Instructions,
+				reqItems, out, usageFromIR(res.Usage), metadata)
+		}
+		writeJSON(w, http.StatusOK, responses.ResponseFromItemsWith(
+			id, req.Model, req.Instructions, res.Items, res.Usage, "completed", metadata))
 		return
 	}
 	reqRecFrom(r.Context()).setStream(true)
@@ -194,6 +213,59 @@ func (s *Server) serveResponses(w http.ResponseWriter, r *http.Request, tgt *rou
 	// Close with a terminal event the upstream may not have sent.
 	_ = enc.Write(&ir.Event{Type: ir.EventCompleted, Finish: res.Finish, Usage: res.Usage})
 	flush()
+	if store {
+		s.saveTurn(id, req.Model, label, req.Instructions, reqItems,
+			responses.ItemsFromIR(res.Items), usageFromIR(res.Usage), metadata)
+	}
+}
+
+// usageFromIR converts IR accounting to the Responses usage shape for storage.
+func usageFromIR(u *ir.Usage) *responses.Usage {
+	if u == nil {
+		return nil
+	}
+	out := &responses.Usage{
+		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+		TotalTokens: u.InputTokens + u.OutputTokens,
+	}
+	if u.CachedTokens > 0 {
+		out.InputTokensDetails = &responses.InputTokenDetails{CachedTokens: u.CachedTokens}
+	}
+	if u.ReasoningTokens > 0 {
+		out.OutputTokensDetails = &responses.OutputTokenDetails{ReasoningTokens: u.ReasoningTokens}
+	}
+	return out
+}
+
+// requestItemsForStorage extracts the wire "input" items of a Responses body.
+func requestItemsForStorage(body []byte) []responses.Item {
+	var doc struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return nil
+	}
+	var one string
+	if json.Unmarshal(doc.Input, &one) == nil {
+		return []responses.Item{{Type: "message", Role: "user", Content: mustJSON([]map[string]any{
+			{"type": "input_text", "text": one},
+		})}}
+	}
+	var items []responses.Item
+	if json.Unmarshal(doc.Input, &items) != nil {
+		return nil
+	}
+	return items
+}
+
+func metadataForStorage(body []byte) json.RawMessage {
+	var doc struct {
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return nil
+	}
+	return doc.Metadata
 }
 
 // handleChatCompletions serves POST /v1/chat/completions for one platform.
@@ -217,10 +289,8 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, tg
 		return
 	}
 	req.RawBody = body
-	if p := os.Getenv("WHALEGATE_DUMP_CLIENT"); p != "" {
-		_ = os.WriteFile(p, body, 0o644)
-	}
-	reqRecFrom(r.Context()).setModel(req.Model)
+	s.dumpClientBody(r, body)
+	s.noteModel(r, tgt, req)
 	routes, err := s.targetRoutes(tgt, req)
 	if err != nil {
 		s.writeTargetError(w, err)
@@ -310,10 +380,8 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, tgt *rout
 		return
 	}
 	req.RawBody = body
-	if p := os.Getenv("WHALEGATE_DUMP_CLIENT"); p != "" {
-		_ = os.WriteFile(p, body, 0o644)
-	}
-	reqRecFrom(r.Context()).setModel(req.Model)
+	s.dumpClientBody(r, body)
+	s.noteModel(r, tgt, req)
 	routes, err := s.targetRoutes(tgt, req)
 	if err != nil {
 		s.writeTargetError(w, err)
@@ -432,10 +500,15 @@ func (s *Server) streamAcross(ctx context.Context, tgt *routeTarget, routes []*p
 			continue
 		}
 		emitted := false
-		res, err := s.streamOnRoute(ctx, route, req, emit, &emitted)
+		attrs := newAttemptAttrs()
+		res, err := s.streamOnRoute(ctx, route, req, emit, &emitted, attrs)
 		release()
+		s.observeAttempt(route, err, attrs, time.Now())
 		if err == nil {
 			route.recordSuccess()
+			if res != nil {
+				s.chargeTurnUsage(ctx, res.Usage)
+			}
 			return res, route, nil
 		}
 		lastErr, lastRoute = err, route
@@ -455,8 +528,9 @@ func (s *Server) streamAcross(ctx context.Context, tgt *routeTarget, routes []*p
 }
 
 // streamOnRoute tries each account of one platform, with the first-byte timer
-// cancelled as soon as the first event arrives.
-func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *ir.Request, emit func(*ir.Event) error, emitted *bool) (*upstream.Result, error) {
+// cancelled as soon as the first event arrives. attrs, when non-nil, records
+// when that first event arrived for the route's latency statistics.
+func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *ir.Request, emit func(*ir.Event) error, emitted *bool, attrs *attemptAttrs) (*upstream.Result, error) {
 	reqRecFrom(ctx).setRoutePlatform(route.cfg.Name)
 	accts := route.pool.Acquire()
 	if len(accts) == 0 {
@@ -472,12 +546,18 @@ func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *i
 			lastErr = ctx.Err()
 			break
 		}
+		if route.dailyQuotaReached(acct.Label) {
+			s.log.Warn("account reached its daily quota, trying next", "platform", route.cfg.Name, "account", acct.Label)
+			continue
+		}
 		reqRecFrom(ctx).setAccount(acct.Label)
+		attrs.markStart()
 		attemptCtx, cancel := context.WithCancel(ctx)
 		timer := time.AfterFunc(timeout, cancel)
 		res, err := route.adapter.Stream(attemptCtx, req, s.credentialFor(route, acct), func(ev *ir.Event) error {
 			timer.Stop()
 			*emitted = true
+			attrs.markFirstByte()
 			return emit(ev)
 		})
 		timer.Stop()
@@ -488,6 +568,7 @@ func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *i
 			rec := reqRecFrom(ctx)
 			rec.setAccount(acct.Label)
 			rec.setUsage(res.Usage)
+			route.noteAccount(acct.Label, true, res.Usage, nil)
 			return res, nil
 		}
 		if timedOut && !*emitted {
@@ -495,13 +576,16 @@ func (s *Server) streamOnRoute(ctx context.Context, route *platformRoute, req *i
 		}
 		lastErr = err
 		if *emitted || ctx.Err() != nil {
+			route.noteAccount(acct.Label, false, res.Usage, err)
 			return res, err
 		}
 		if retryable(err) {
+			route.noteAccount(acct.Label, false, nil, err)
 			route.pool.Cool(acct.Label, cooldownFor(err))
 			s.log.Warn("account failed, trying next", "platform", route.cfg.Name, "account", acct.Label, "err", err)
 			continue
 		}
+		route.noteAccount(acct.Label, false, nil, err)
 		return res, err
 	}
 	if lastErr == nil {
@@ -527,10 +611,15 @@ func (s *Server) completeAcross(ctx context.Context, tgt *routeTarget, routes []
 			lastErr, lastRoute = lerr, route
 			continue
 		}
-		res, err := s.completeOnRoute(ctx, route, req)
+		attrs := newAttemptAttrs()
+		res, err := s.completeOnRoute(ctx, route, req, attrs)
 		release()
+		s.observeAttempt(route, err, attrs, time.Now())
 		if err == nil {
 			route.recordSuccess()
+			if res != nil {
+				s.chargeTurnUsage(ctx, res.Usage)
+			}
 			return res, route, nil
 		}
 		lastErr, lastRoute = err, route
@@ -550,7 +639,7 @@ func (s *Server) completeAcross(ctx context.Context, tgt *routeTarget, routes []
 }
 
 // completeOnRoute tries each account of one platform for a non-streaming turn.
-func (s *Server) completeOnRoute(ctx context.Context, route *platformRoute, req *ir.Request) (*upstream.Result, error) {
+func (s *Server) completeOnRoute(ctx context.Context, route *platformRoute, req *ir.Request, attrs *attemptAttrs) (*upstream.Result, error) {
 	reqRecFrom(ctx).setRoutePlatform(route.cfg.Name)
 	accts := route.pool.Acquire()
 	if len(accts) == 0 {
@@ -562,16 +651,24 @@ func (s *Server) completeOnRoute(ctx context.Context, route *platformRoute, req 
 			lastErr = ctx.Err()
 			break
 		}
+		if route.dailyQuotaReached(acct.Label) {
+			s.log.Warn("account reached its daily quota, trying next", "platform", route.cfg.Name, "account", acct.Label)
+			continue
+		}
 		reqRecFrom(ctx).setAccount(acct.Label)
+		attrs.markStart()
 		res, err := route.adapter.Complete(ctx, req, s.credentialFor(route, acct))
 		if err == nil {
+			attrs.markFirstByte()
 			route.pool.Warm(acct.Label)
 			rec := reqRecFrom(ctx)
 			rec.setAccount(acct.Label)
 			rec.setUsage(res.Usage)
+			route.noteAccount(acct.Label, true, res.Usage, nil)
 			return res, nil
 		}
 		lastErr = err
+		route.noteAccount(acct.Label, false, nil, err)
 		if retryable(err) && ctx.Err() == nil {
 			route.pool.Cool(acct.Label, cooldownFor(err))
 			continue

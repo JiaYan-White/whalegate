@@ -329,7 +329,9 @@ func TestTokenStoreIgnoresAStaleTempLeftover(t *testing.T) {
 	}
 	for _, e := range entries {
 		switch e.Name() {
-		case "tokens.json", "sessions", "tokens.json.tmp":
+		case "tokens.json", "sessions", "tokens.json.tmp",
+			// The persisted request log (P1-26) also lives in the session dir.
+			reqLogFileName:
 		default:
 			t.Fatalf("unexpected leftover file %q", e.Name())
 		}

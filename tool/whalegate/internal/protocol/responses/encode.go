@@ -3,6 +3,7 @@ package responses
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"whalegate/internal/ir"
 )
@@ -22,6 +23,7 @@ func EncodeRequest(r *ir.Request) ([]byte, error) {
 		Temperature:       r.Temperature,
 		TopP:              r.TopP,
 		MaxOutputTokens:   r.MaxOutputTokens,
+		Background:        r.Background,
 		Store:             r.Store,
 		Metadata:          r.Metadata,
 		ToolChoice:        EncodeToolChoice(r.ToolChoice),
@@ -189,14 +191,35 @@ func encodeParts(parts []ir.Part) []Part {
 	return out
 }
 
+// ItemsFromIR exposes the wire item shape of IR items for callers that need to
+// store or replay a response outside the encoder (gateway response store).
+func ItemsFromIR(items []ir.Item) []Item {
+	out := make([]Item, 0, len(items))
+	for i := range items {
+		out = append(out, encodeItem(&items[i]))
+	}
+	return out
+}
+
 // ResponseFromItems assembles a completed non-streaming Response.
 func ResponseFromItems(id, model string, items []ir.Item, usage *ir.Usage, status string) *Response {
+	return ResponseFromItemsWith(id, model, "", items, usage, status, nil)
+}
+
+// ResponseFromItemsWith is ResponseFromItems plus created_at, instructions and
+// metadata; the stored-response GET path uses it to replay a saved object.
+func ResponseFromItemsWith(id, model, instructions string, items []ir.Item, usage *ir.Usage, status string, metadata json.RawMessage) *Response {
 	resp := &Response{
-		ID:     id,
-		Object: "response",
-		Status: status,
-		Model:  model,
-		Output: make([]Item, 0, len(items)),
+		ID:           id,
+		Object:       "response",
+		Status:       status,
+		Model:        model,
+		Instructions: instructions,
+		Metadata:     metadata,
+		Output:       make([]Item, 0, len(items)),
+	}
+	if resp.CreatedAt == 0 {
+		resp.CreatedAt = time.Now().Unix()
 	}
 	for i := range items {
 		resp.Output = append(resp.Output, encodeItem(&items[i]))

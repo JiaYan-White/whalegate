@@ -861,6 +861,10 @@
   .meta > div { min-width: 0; font-size: 13px; line-height: 1.6; }
   .meta b { display: inline-block; min-width: 68px; color: var(--dim); font-weight: 450; font-size: 12px; }
   .meta span { color: #cfd8e9; word-break: break-all; }
+  .account-stats { display: grid; gap: 6px; }
+  .account-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12.5px; }
+  .account-line .mono { color: #cfd8e9; word-break: normal; }
+  .hint.bad-text { color: var(--bad); font-size: 12px; margin: 2px 0 0; }
   .subcard {
     margin-top: 14px;
     padding: 14px 16px;
@@ -1466,6 +1470,7 @@
         <label class="check"><input type="checkbox" id="autoRefresh" checked>自动刷新</label>
         <button class="btn ghost small" type="button" id="refreshMonitor">立即刷新</button>
         <button class="btn ghost small danger" type="button" id="clearRequests">清空记录</button>
+        <label class="check"><input type="checkbox" id="reqPersisted">含历史（重启前的记录）</label>
       </div>
     </div>
 
@@ -1561,17 +1566,39 @@
       </div>
       <div class="row">
         <select id="tokenPlatform"></select>
+        <select id="tokenExpiry" title="有效期">
+          <option value="0">永不过期</option>
+          <option value="7">7 天后过期</option>
+          <option value="30">30 天后过期</option>
+          <option value="90">90 天后过期</option>
+        </select>
         <button class="btn primary" type="button" id="createToken">生成并复制新 key</button>
+        <button class="btn ghost small danger" type="button" id="revokeAllTokens">全部停用</button>
       </div>
       <div id="tokenResult" hidden></div>
       <div class="empty" id="tokenEmpty" hidden>还没有在控制台创建本地 key。</div>
       <div class="table-wrap" style="margin-top:10px">
         <table>
-          <thead><tr><th>平台</th><th>Key 提示</th><th>来源</th><th>创建时间</th><th>最近使用</th><th>操作</th></tr></thead>
+          <thead><tr><th>平台</th><th>备注</th><th>Key 提示</th><th>来源</th><th>状态</th><th>今日用量</th><th>额度</th><th>最近使用</th><th>操作</th></tr></thead>
           <tbody id="tokenRows"></tbody>
         </table>
       </div>
-      <div class="hint" style="margin-top:8px">config.yaml 声明的 key 在这里只读；要删除请编辑配置文件。</div>
+      <div class="hint" style="margin-top:8px">config.yaml 声明的 key 在这里只读；要删除请编辑配置文件。额度按本机内存计数，重启后从零开始。</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>模型别名</h2>
+          <p class="hint">config.yaml → model_map（全局）与平台 → model_map（优先）。写成「平台名/模型」可让 auto 固定到该平台。</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>客户端模型名</th><th>实际模型</th><th>来源</th><th>状态</th></tr></thead>
+          <tbody id="aliasRows"></tbody>
+        </table>
+      </div>
     </div>
 
     <div class="grid-main">
@@ -1586,6 +1613,11 @@
           <dt>全局并发</dt><dd id="infoLimits">—</dd>
           <dt>聚合路由</dt><dd id="infoAuto">—</dd>
           <dt>健康检查</dt><dd id="infoHealth">—</dd>
+          <dt>指标</dt><dd><a href="/api/metrics" target="_blank" rel="noopener">Prometheus 格式 /api/metrics</a></dd>
+          <dt>排查</dt><dd class="row" style="gap:8px">
+            <button class="btn ghost small" type="button" id="downloadDiag">导出诊断包</button>
+            <a class="btn ghost small" href="/api/logs/download" download>下载日志</a>
+          </dd>
         </dl>
         <div class="hint" style="margin-top:10px">控制台与代理共用一个监听端口；控制台的 <code>/api/*</code> 只接受本机回环请求。</div>
       </div>
@@ -2413,6 +2445,34 @@
     return names + " · " + strategyName(p.strategy);
   }
 
+  // Per-account usage: which credential served how many requests this run, how
+  // many failed, and how much of its declared daily quota is spent.
+  function accountStatsBlock(p) {
+    const rows = p.account_stats || [];
+    if (!rows.length) return null;
+    const box = h("div", "account-stats");
+    rows.forEach((a) => {
+      const line = h("div", "account-line");
+      const name = h("span", "mono", a.label);
+      if (a.cooling) name.appendChild(h("span", "chip warn", " 冷却中"));
+      line.appendChild(name);
+      const detail = [];
+      detail.push(a.requests + " 次");
+      if (a.errors) detail.push(a.errors + " 次失败");
+      if (a.input_tokens || a.output_tokens) {
+        detail.push(fmtTokens(a.input_tokens) + " 入 / " + fmtTokens(a.output_tokens) + " 出");
+      }
+      if (a.daily_quota) detail.push("今日 " + a.daily_used + "/" + a.daily_quota);
+      line.appendChild(h("span", "dim", " · " + detail.join(" · ")));
+      if (a.last_error) {
+        const e = h("div", "hint bad-text", "最近错误：" + a.last_error);
+        line.appendChild(e);
+      }
+      box.appendChild(line);
+    });
+    return box;
+  }
+
   function actionBtn(idx, label, act, primary, danger) {
     const b = h("button", "btn small" + (primary ? " primary" : "") + (danger ? " danger" : ""), label);
     b.type = "button";
@@ -2487,6 +2547,8 @@
     const meta = h("div", "meta");
     meta.appendChild(metaRow("上游地址", p.base_url || "浏览器登录（无 API 地址）", !!p.base_url));
     meta.appendChild(metaRow("账号", accountSummary(p)));
+    const stats = accountStatsBlock(p);
+    if (stats) meta.appendChild(stats);
     meta.appendChild(metaRow("上游凭据", p.is_web
       ? (p.session && p.session.oauth ? "OAuth 已授权" : p.session && p.session.present ? "已保存登录态" : "未登录")
       : (p.has_key ? "已配置 · " + sourceName(p.key_source) : "未配置")));
@@ -3069,12 +3131,15 @@
   }
 
   async function loadMonitor() {
-    if (S.monitorBusy) return;
+    // A forced load (e.g. after ticking "含历史") runs even while a poll is in
+    // flight; the later response wins and simply replaces the table.
+    const forced = arguments[0] === true;
+    if (S.monitorBusy && !forced) return;
     S.monitorBusy = true;
     loadUsage();
     try {
       const results = await Promise.all([
-        api("/api/requests?n=200"),
+        api("/api/requests?n=200" + ($("reqPersisted") && $("reqPersisted").checked ? "&source=persisted" : "")),
         api("/api/logs?n=300")
       ]);
       S.requests = (results[0] && results[0].records) || [];
@@ -3401,21 +3466,55 @@
     if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   }
 
+  function fmtLimit(n) {
+    if (!n) return "不限";
+    return n >= 1000 ? fmtTokens(n) : String(n);
+  }
+
+  function tokenLimitText(l) {
+    if (!l) return "";
+    const parts = [];
+    if (l.rpm) parts.push(l.rpm + "/分");
+    if (l.tpm) parts.push(fmtLimit(l.tpm) + " tok/分");
+    if (l.daily_requests) parts.push(l.daily_requests + "/天");
+    if (l.daily_tokens) parts.push(fmtLimit(l.daily_tokens) + " tok/天");
+    return parts.join(" · ");
+  }
+
   function tokenRow(t) {
     const tr = h("tr");
     const label = t.platform === "auto" ? "auto · 聚合路由" : (t.platform || "全局（所有路由与平台）");
     tr.appendChild(h("td", null, label));
+    tr.appendChild(h("td", t.label ? null : "dim", t.label || "—"));
     tr.appendChild(h("td", "mono", t.hint || "—"));
     const src = h("td");
     src.appendChild(h("span", "chip" + (t.source === "config" ? "" : " ok"),
       t.source === "config" ? "config.yaml" : "控制台"));
     tr.appendChild(src);
-    tr.appendChild(h("td", "mono", t.created ? fmtWhen(t.created) : "—"));
+    const st = h("td");
+    if (t.expired) st.appendChild(h("span", "chip bad", "已过期"));
+    else if (t.disabled) st.appendChild(h("span", "chip bad", "已停用"));
+    else if (t.expires_at) st.appendChild(h("span", "chip", "有效至 " + fmtWhen(t.expires_at)));
+    else st.appendChild(h("span", "chip ok", "有效"));
+    tr.appendChild(st);
+    const u = t.usage || null;
+    tr.appendChild(h("td", "mono", u ? (u.requests + " 次 · " + fmtTokens(u.tokens)) : "—"));
+    const lt = tokenLimitText(t.limits);
+    tr.appendChild(h("td", lt ? "mono" : "dim", lt || "不限"));
     tr.appendChild(h("td", "mono", t.last_used ? fmtWhen(t.last_used) : "从未使用"));
     const act = h("td");
     if (t.source === "config") {
       act.appendChild(h("span", "dim", "只读"));
     } else {
+      const ed = h("button", "btn ghost small", t.disabled ? "启用" : "停用");
+      ed.type = "button";
+      ed.dataset.tokenToggle = t.id;
+      ed.dataset.disabled = t.disabled ? "0" : "1";
+      act.appendChild(ed);
+      const lim = h("button", "btn ghost small", "额度");
+      lim.type = "button";
+      lim.dataset.tokenLimits = t.id;
+      act.appendChild(lim);
       const del = h("button", "btn ghost small danger", "删除");
       del.type = "button";
       del.dataset.token = t.id;
@@ -3423,6 +3522,94 @@
     }
     tr.appendChild(act);
     return tr;
+  }
+
+  async function toggleToken(id, disable, btn) {
+    btn.disabled = true;
+    try {
+      await api("/api/tokens?id=" + encodeURIComponent(id), {
+        method: "PATCH", body: { disabled: !!disable },
+      });
+      toast(disable ? "已停用，使用它的客户端会收到 401" : "已重新启用", "ok");
+      await loadTokens();
+    } catch (e) {
+      toast("修改失败：" + e.message, "bad");
+      btn.disabled = false;
+    }
+  }
+
+  async function editTokenLimits(id, btn) {
+    const cur = (S.tokens || []).find((t) => t.id === id) || {};
+    const curL = cur.limits || {};
+    const ask = (name, title, val) => {
+      const v = prompt("本地 key 的" + title + "（0 = 不限）", String(val || 0));
+      if (v === null) return null;
+      const n = parseInt(v, 10);
+      if (!(n >= 0)) {
+        toast(name + " 需要是非负整数", "bad");
+        return null;
+      }
+      return n;
+    };
+    const rpm = ask("每分钟请求数", "每分钟请求数（RPM）", curL.rpm);
+    if (rpm === null) return;
+    const tpm = ask("每分钟 token", "每分钟 token（TPM）", curL.tpm);
+    if (tpm === null) return;
+    const day = ask("每天请求数", "每天请求数", curL.daily_requests);
+    if (day === null) return;
+    const dayTok = ask("每天 token", "每天 token", curL.daily_tokens);
+    if (dayTok === null) return;
+    btn.disabled = true;
+    try {
+      await api("/api/tokens?id=" + encodeURIComponent(id), {
+        method: "PATCH",
+        body: { limits: { rpm: rpm, tpm: tpm, daily_requests: day, daily_tokens: dayTok } },
+      });
+      toast("额度已更新", "ok");
+      await loadTokens();
+    } catch (e) {
+      toast("修改失败：" + e.message, "bad");
+      btn.disabled = false;
+    }
+  }
+
+  async function revokeAllTokens(btn) {
+    if (!confirm("停用所有控制台创建的本地 key？config.yaml 里的 key 不受影响。")) return;
+    btn.disabled = true;
+    try {
+      const r = await api("/api/tokens/revoke-all", { method: "POST" });
+      toast("已停用 " + ((r && r.removed) || 0) + " 个本地 key", "ok");
+      S.minted = {};
+      await loadTokens();
+      renderSnippet();
+    } catch (e) {
+      toast("操作失败：" + e.message, "bad");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function downloadDiag(btn) {
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/diag", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "whalegate-diag.json";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        URL.revokeObjectURL(a.href);
+        a.remove();
+      }, 1000);
+      toast("诊断包已导出（密钥已打码）", "ok");
+    } catch (e) {
+      toast("导出失败：" + e.message, "bad");
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   function renderTokens() {
@@ -3493,7 +3680,8 @@
     btn.disabled = true;
     btn.textContent = "生成中…";
     try {
-      const r = await api("/api/tokens", { method: "POST", body: { platform: platform } });
+      const days = parseInt(($("tokenExpiry") || {}).value || "0", 10) || 0;
+      const r = await api("/api/tokens", { method: "POST", body: { platform: platform, expires_in_days: days } });
       if (!r || !r.key) throw new Error("服务端没有返回 key");
       if (platform) S.minted[platform] = { key: r.key, id: r.id };
       showNewToken(r, platform);
@@ -3530,12 +3718,39 @@
     }
   }
 
+  // Model aliases (config.yaml model_map) are shown read-only: they explain why
+  // a client model name may reach an upstream under a different name.
+  function renderAliases() {
+    const box = $("aliasRows");
+    if (!box) return;
+    const list = (S.data && S.data.aliases) || [];
+    box.textContent = "";
+    if (!list.length) {
+      const tr = h("tr");
+      const td = h("td", "dim", "未配置别名。在 config.yaml 里加 model_map 即可把客户端模型名映射到上游模型，平台名/模型 形式还能把 auto 固定到某个平台。");
+      td.colSpan = 4;
+      tr.appendChild(td);
+      box.appendChild(tr);
+      return;
+    }
+    list.forEach((a) => {
+      const tr = h("tr");
+      tr.appendChild(h("td", "mono", a.from));
+      tr.appendChild(h("td", "mono", a.to));
+      tr.appendChild(h("td", null, a.scope === "global" ? "全局 model_map" : a.scope));
+      const st = h("td");
+      st.appendChild(h("span", "chip" + (a.active ? " ok" : ""), a.active ? "生效中" : "被平台覆盖"));
+      tr.appendChild(st);
+      box.appendChild(tr);
+    });
+  }
+
   // ---------- state polling ----------
 
   function signature(d) {
     const rows = (d.platforms || []).map((p) => [
       p.name, p.type, p.base_url, p.models, p.endpoint, p.listen, p.client_key,
-      p.accounts, p.account_labels, p.has_key, p.key_source, p.can_edit_key,
+      p.accounts, p.account_labels, p.account_stats, p.has_key, p.key_source, p.can_edit_key,
       p.strategy, p.enabled, p.status, p.status_message, p.login_mode,
       p.session ? [
         p.session.present, p.session.readable, p.session.cookie_count,
@@ -3637,6 +3852,7 @@
         renderInfo();
         renderTokenPlatforms();
       }
+      renderAliases();
       if (S.tab === "monitor") syncMonitorPlatforms();
     } catch (e) {
       S.failCount++;
@@ -3996,6 +4212,7 @@
     $("clearRequests").addEventListener("click", clearRequests);
     $("reqPlatform").addEventListener("change", renderMonitor);
     $("reqErrors").addEventListener("change", renderMonitor);
+    if ($("reqPersisted")) $("reqPersisted").addEventListener("change", () => loadMonitor(true));
     $("autoRefresh").addEventListener("change", () => {
       try {
         localStorage.setItem("wg.autoRefresh", $("autoRefresh").checked ? "1" : "0");
@@ -4004,9 +4221,21 @@
 
     $("createToken").addEventListener("click", () => createToken($("createToken")));
     $("tokenRows").addEventListener("click", (ev) => {
+      const tg = ev.target.closest("button[data-token-toggle]");
+      if (tg) {
+        toggleToken(tg.dataset.tokenToggle, tg.dataset.disabled === "1", tg);
+        return;
+      }
+      const lm = ev.target.closest("button[data-token-limits]");
+      if (lm) {
+        editTokenLimits(lm.dataset.tokenLimits, lm);
+        return;
+      }
       const b = ev.target.closest("button[data-token]");
       if (b) deleteToken(b.dataset.token, b);
     });
+    if ($("revokeAllTokens")) $("revokeAllTokens").addEventListener("click", () => revokeAllTokens($("revokeAllTokens")));
+    if ($("downloadDiag")) $("downloadDiag").addEventListener("click", () => downloadDiag($("downloadDiag")));
 
     wirePalette();
   }

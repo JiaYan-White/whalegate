@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"runtime"
 )
 
 // 本地接入令牌（客户端连网关时出示的 key）的管理。
@@ -67,6 +69,24 @@ type tokenEntry struct {
 	// omitzero, not omitempty: omitempty has no effect on a struct, so an unused
 	// token would otherwise persist as "0001-01-01T00:00:00Z".
 	LastUsed time.Time `json:"last_used,omitzero"`
+	// ExpiresAt is when the key stops working. Zero means "never".
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Disabled revokes the key without deleting its row, so the console keeps
+	// its history and a mistakenly revoked key can be re-enabled.
+	Disabled bool `json:"disabled,omitempty"`
+	// Limits caps what this key may spend (P1-21). Nil means unlimited.
+	Limits *tokenLimits `json:"limits,omitempty"`
+}
+
+// active reports whether the entry may authenticate at t.
+func (e tokenEntry) active(t time.Time) bool {
+	if e.Disabled || e.Key == "" {
+		return false
+	}
+	if !e.ExpiresAt.IsZero() && t.After(e.ExpiresAt) {
+		return false
+	}
+	return true
 }
 
 // tokenFile is the on-disk document.
@@ -131,8 +151,9 @@ func newTokenStore(path string, log *slog.Logger) (*tokenStore, error) {
 // own the store exclusively during construction.
 func (ts *tokenStore) rebuild() {
 	idx := &tokenIndex{byPlat: map[string][]indexedKey{}}
+	now := time.Now()
 	for _, e := range ts.entries {
-		if e.Key == "" {
+		if !e.active(now) {
 			continue
 		}
 		ik := indexedKey{key: []byte(e.Key), id: e.ID}
@@ -174,6 +195,59 @@ func (ts *tokenStore) match(platform string, key []byte) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// limitsOf returns the limits attached to a token id, nil when the token is
+// unknown or unlimited.
+func (ts *tokenStore) limitsOf(id string) *tokenLimits {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for i := range ts.entries {
+		if ts.entries[i].ID == id {
+			return ts.entries[i].Limits
+		}
+	}
+	return nil
+}
+
+// get returns one entry by id.
+func (ts *tokenStore) get(id string) (tokenEntry, bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for i := range ts.entries {
+		if ts.entries[i].ID == id {
+			return ts.entries[i], true
+		}
+	}
+	return tokenEntry{}, false
+}
+
+// update applies fn to the entry with id and persists. A write failure restores
+// the previous entry, so a failed edit never survives only in memory.
+func (ts *tokenStore) update(id string, fn func(*tokenEntry)) (tokenEntry, error) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	idx := -1
+	for i := range ts.entries {
+		if ts.entries[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return tokenEntry{}, errTokenNotFound
+	}
+	old := ts.entries[idx]
+	next := old
+	fn(&next)
+	ts.entries[idx] = next
+	ts.rebuild()
+	if err := ts.writeLocked(); err != nil {
+		ts.entries[idx] = old
+		ts.rebuild()
+		return tokenEntry{}, err
+	}
+	return next, nil
 }
 
 // list returns a copy of every stored entry, oldest first.
@@ -261,11 +335,16 @@ func (ts *tokenStore) touch(id string) {
 		ts.entries[i].LastUsed = time.Now().UTC()
 		ts.dirty = true
 		if ts.timer == nil {
-			ts.timer = time.AfterFunc(touchFlushDelay, ts.flush)
+			ts.timer = time.AfterFunc(touchFlushDelay, ts.flushQuiet)
 		}
 		return
 	}
 }
+
+// flushQuiet is the timer callback: it takes the lock itself, so it must not run
+// under the caller's lock (defer runs at return, but a Timer callback can fire
+// concurrently with any store method).
+func (ts *tokenStore) flushQuiet() { ts.flush() }
 
 // flush persists pending last_used updates.
 func (ts *tokenStore) flush() {
@@ -358,8 +437,42 @@ func (s *Server) openTokenStore() error {
 		return err
 	}
 	s.tokens = st
+	// A server that is never Shutdown'd (tests, a failed Start) must still stop
+	// its deferred last_used flush, or it would write into a directory its owner
+	// has already cleaned up.
+	runtime.SetFinalizer(s, (*Server).closeStores)
 	s.log.Info("token store ready", "path", st.path)
 	return nil
+}
+
+// Close cancels the pending last_used flush and writes any pending change.
+func (ts *tokenStore) Close() {
+	if ts == nil {
+		return
+	}
+	ts.mu.Lock()
+	if ts.timer != nil {
+		ts.timer.Stop()
+		ts.timer = nil
+	}
+	dirty := ts.dirty
+	ts.mu.Unlock()
+	if dirty {
+		ts.flush()
+	}
+}
+
+// closeStores releases every background ticker a server may have started.
+func (s *Server) closeStores() {
+	if s == nil {
+		return
+	}
+	if s.tokens != nil {
+		s.tokens.Close()
+	}
+	if s.stats != nil {
+		s.stats.Close()
+	}
 }
 
 // newTokenID mints a stable, non-secret identifier used by DELETE.
@@ -418,15 +531,35 @@ func formatTokenTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// idFor returns the id of the stored token that equals key, or "" when the key
+// is one of the config keys (or present in no store). It lets dispatch attach
+// the token id to the request context without a second comparison pass.
+func (ts *tokenStore) idFor(platform, key string) string {
+	if ts == nil || key == "" {
+		return ""
+	}
+	e, ok := ts.findByKey(platform, key)
+	if !ok || !e.active(time.Now()) {
+		return ""
+	}
+	return e.ID
+}
+
 // tokenView is one row of GET /api/tokens. It carries a hint, never a plaintext
 // key.
 type tokenView struct {
-	ID       string `json:"id"`
-	Platform string `json:"platform"`
-	Hint     string `json:"hint"`
-	Source   string `json:"source"`
-	Created  string `json:"created,omitempty"`
-	LastUsed string `json:"last_used,omitempty"`
+	ID        string        `json:"id"`
+	Platform  string        `json:"platform"`
+	Hint      string        `json:"hint"`
+	Source    string        `json:"source"`
+	Label     string        `json:"label,omitempty"`
+	Created   string        `json:"created,omitempty"`
+	LastUsed  string        `json:"last_used,omitempty"`
+	ExpiresAt string        `json:"expires_at,omitempty"`
+	Expired   bool          `json:"expired,omitempty"`
+	Disabled  bool          `json:"disabled,omitempty"`
+	Limits    *tokenLimits  `json:"limits,omitempty"`
+	Usage     *keyUsageView `json:"usage,omitempty"`
 }
 
 // tokensResponse is the GET /api/tokens body.
@@ -440,6 +573,20 @@ type tokenCreateRequest struct {
 	Platform string `json:"platform"`
 	Key      string `json:"key"`
 	Label    string `json:"label"`
+	// ExpiresInDays sets an expiry; zero means "never".
+	ExpiresInDays int `json:"expires_in_days"`
+	// Limits caps this key's usage; omitted fields mean unlimited.
+	Limits *tokenLimits `json:"limits"`
+}
+
+// tokenPatchRequest is the PATCH /api/tokens?id= body. Every field is optional;
+// a pointer tells "set to this" apart from "leave alone".
+type tokenPatchRequest struct {
+	Label         *string      `json:"label"`
+	Disabled      *bool        `json:"disabled"`
+	ExpiresInDays *int         `json:"expires_in_days"`
+	ClearExpiry   bool         `json:"clear_expiry"`
+	Limits        *tokenLimits `json:"limits"`
 }
 
 // tokenCreatedResponse is the POST /api/tokens body. Key is the plaintext, and
@@ -461,20 +608,28 @@ type tokenDeletedResponse struct {
 
 // handleTokens serves the console's local-token API:
 //
-//	GET    /api/tokens           list config + stored tokens (hints only)
-//	POST   /api/tokens           add {"platform","key","label"}
-//	DELETE /api/tokens?id=<id>   remove one stored token
+//	GET    /api/tokens              list config + stored tokens (hints only)
+//	POST   /api/tokens              add {"platform","key","label","expires_in_days","limits"}
+//	PATCH  /api/tokens?id=<id>      edit label, disabled, expiry and limits
+//	DELETE /api/tokens?id=<id>      remove one stored token
+//	POST   /api/tokens/revoke-all   remove every stored token
 func (c *console) handleTokens(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/tokens/revoke-all" {
+		c.revokeAllTokens(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		c.listTokens(w)
 	case http.MethodPost:
 		c.createToken(w, r)
+	case http.MethodPatch:
+		c.patchToken(w, r)
 	case http.MethodDelete:
 		c.deleteToken(w, r)
 	default:
-		w.Header().Set("Allow", "GET, POST, DELETE")
-		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET, POST or DELETE")
+		w.Header().Set("Allow", "GET, POST, PATCH, DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use GET, POST, PATCH or DELETE")
 	}
 }
 
@@ -482,15 +637,26 @@ func (c *console) listTokens(w http.ResponseWriter) {
 	s := c.srv
 	out := make([]tokenView, 0)
 	if s.tokens != nil {
+		now := time.Now()
 		for _, e := range s.tokens.list() {
-			out = append(out, tokenView{
-				ID:       e.ID,
-				Platform: e.Platform,
-				Hint:     keyHint([]string{e.Key}),
-				Source:   "store",
-				Created:  formatTokenTime(e.Created),
-				LastUsed: formatTokenTime(e.LastUsed),
-			})
+			row := tokenView{
+				ID:        e.ID,
+				Platform:  e.Platform,
+				Hint:      keyHint([]string{e.Key}),
+				Source:    "store",
+				Label:     e.Label,
+				Created:   formatTokenTime(e.Created),
+				LastUsed:  formatTokenTime(e.LastUsed),
+				ExpiresAt: formatTokenTime(e.ExpiresAt),
+				Expired:   !e.ExpiresAt.IsZero() && now.After(e.ExpiresAt),
+				Disabled:  e.Disabled,
+				Limits:    e.Limits,
+			}
+			if s.keyUsage != nil {
+				u := s.keyUsage.get(e.ID, now)
+				row.Usage = &u
+			}
+			out = append(out, row)
 		}
 	}
 	// Config-declared keys come last: they are read-only here, and DELETE
@@ -570,6 +736,14 @@ func (c *console) createToken(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("key 太短，至少 %d 个字符", minTokenKeyLen))
 		return
 	}
+	if err := validateTokenLimits(req.Limits); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "expires_in_days 必须在 0~3650 之间")
+		return
+	}
 	// The same key for the same platform is one token, not two rows in the UI.
 	if existing, ok := s.tokens.findByKey(platform, key); ok {
 		writeJSON(w, http.StatusOK, tokenCreatedResponse{
@@ -588,6 +762,10 @@ func (c *console) createToken(w http.ResponseWriter, r *http.Request) {
 	entry := tokenEntry{
 		ID: id, Platform: platform, Key: key,
 		Label: strings.TrimSpace(req.Label), Created: now,
+		Limits: req.Limits,
+	}
+	if req.ExpiresInDays > 0 {
+		entry.ExpiresAt = now.AddDate(0, 0, req.ExpiresInDays)
 	}
 	if err := s.tokens.add(entry); err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "保存令牌失败: "+err.Error())
@@ -627,4 +805,111 @@ func (c *console) deleteToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("local token removed", "id", id)
 	writeJSON(w, http.StatusOK, tokenDeletedResponse{OK: true, ID: id})
+}
+
+// validateTokenLimits rejects negative budgets; every field is optional.
+func validateTokenLimits(l *tokenLimits) error {
+	if l == nil {
+		return nil
+	}
+	if l.RPM < 0 || l.TPM < 0 || l.DailyRequests < 0 || l.DailyTokens < 0 {
+		return errors.New("limits 里的数值不能为负；0 表示不限制")
+	}
+	return nil
+}
+
+// patchToken edits one stored token: label, disabled, expiry and limits. The
+// key itself is never editable (changing it would silently break a client's
+// config; issue a new token instead).
+func (c *console) patchToken(w http.ResponseWriter, r *http.Request) {
+	s := c.srv
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "缺少 id 参数")
+		return
+	}
+	if s.isConfigTokenID(id) {
+		writeError(w, http.StatusBadRequest, "config_managed", "该令牌来自 config.yaml，请在配置文件中修改")
+		return
+	}
+	if s.tokens == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "本机令牌存储不可用")
+		return
+	}
+	var req tokenPatchRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if err := validateTokenLimits(req.Limits); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if req.ExpiresInDays != nil && (*req.ExpiresInDays < 0 || *req.ExpiresInDays > 3650) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "expires_in_days 必须在 0~3650 之间")
+		return
+	}
+	updated, err := s.tokens.update(id, func(e *tokenEntry) {
+		if req.Label != nil {
+			e.Label = strings.TrimSpace(*req.Label)
+		}
+		if req.Disabled != nil {
+			e.Disabled = *req.Disabled
+		}
+		if req.ClearExpiry {
+			e.ExpiresAt = time.Time{}
+		} else if req.ExpiresInDays != nil && *req.ExpiresInDays > 0 {
+			e.ExpiresAt = time.Now().UTC().AddDate(0, 0, *req.ExpiresInDays)
+		}
+		if req.Limits != nil {
+			if *req.Limits == (tokenLimits{}) {
+				e.Limits = nil
+			} else {
+				l := *req.Limits
+				e.Limits = &l
+			}
+		}
+	})
+	if err != nil {
+		if errors.Is(err, errTokenNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "没有 id 为 "+id+" 的令牌")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "更新令牌失败: "+err.Error())
+		return
+	}
+	s.log.Info("local token updated", "id", id, "disabled", updated.Disabled)
+	writeJSON(w, http.StatusOK, tokenView{
+		ID: updated.ID, Platform: updated.Platform, Hint: keyHint([]string{updated.Key}),
+		Source: "store", Label: updated.Label, Created: formatTokenTime(updated.Created),
+		LastUsed: formatTokenTime(updated.LastUsed), ExpiresAt: formatTokenTime(updated.ExpiresAt),
+		Disabled: updated.Disabled, Limits: updated.Limits,
+	})
+}
+
+// revokeAllTokens removes every console-issued token. Config keys are untouched
+// (they live in config.yaml and would just come back on restart).
+func (c *console) revokeAllTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	s := c.srv
+	if s.tokens == nil {
+		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "本机令牌存储不可用")
+		return
+	}
+	// Every row is disabled, not deleted: the console keeps its history and a
+	// mistakenly revoked key can be re-enabled from the same table.
+	removed := 0
+	for _, e := range s.tokens.list() {
+		if e.Disabled {
+			continue
+		}
+		if _, err := s.tokens.update(e.ID, func(t *tokenEntry) { t.Disabled = true }); err == nil {
+			removed++
+		}
+	}
+	s.log.Warn("all local tokens revoked", "count", removed)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
 }

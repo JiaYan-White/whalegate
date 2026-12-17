@@ -200,6 +200,17 @@ func (r *platformRoute) cooling(now time.Time) bool {
 	return now.Before(r.coolUntil)
 }
 
+// cooldownRemaining is how much longer the route stays cooled down; zero when
+// it is not cooling.
+func (r *platformRoute) cooldownRemaining(now time.Time) time.Duration {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if !now.Before(r.coolUntil) {
+		return 0
+	}
+	return r.coolUntil.Sub(now)
+}
+
 // healthyNow reports whether the route should be preferred by auto routing.
 func (r *platformRoute) healthyNow(now time.Time) bool {
 	return !r.cooling(now) && r.pool.Ready()

@@ -57,6 +57,13 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 
 	out.Temperature = req.Temperature
 	out.TopP = req.TopP
+	out.Seed = req.Seed
+	out.PresencePenalty = req.PresencePenalty
+	out.FrequencyPenalty = req.FrequencyPenalty
+	out.LogitBias = req.LogitBias
+	out.Logprobs = req.Logprobs
+	out.TopLogprobs = req.TopLogprobs
+	out.N = req.N
 	out.ToolChoice = decodeToolChoice(req.ToolChoice)
 	out.ParallelToolCalls = req.ParallelToolCalls
 	out.StopSequences = decodeStop(req.Stop)
@@ -279,6 +286,13 @@ func EncodeRequest(r *ir.Request) ([]byte, error) {
 	req.ParallelToolCalls = r.ParallelToolCalls
 	req.Temperature = r.Temperature
 	req.TopP = r.TopP
+	req.Seed = r.Seed
+	req.PresencePenalty = r.PresencePenalty
+	req.FrequencyPenalty = r.FrequencyPenalty
+	req.LogitBias = r.LogitBias
+	req.Logprobs = r.Logprobs
+	req.TopLogprobs = r.TopLogprobs
+	req.N = r.N
 	switch len(r.StopSequences) {
 	case 0:
 	case 1:
@@ -326,7 +340,8 @@ func mergeClientExtras(encoded []byte, r *ir.Request) ([]byte, error) {
 		switch k {
 		case "model", "messages", "tools", "tool_choice", "parallel_tool_calls",
 			"temperature", "top_p", "top_k", "stop", "max_tokens", "max_completion_tokens",
-			"stream", "stream_options":
+			"stream", "stream_options", "seed", "presence_penalty", "frequency_penalty",
+			"logit_bias", "logprobs", "top_logprobs", "n":
 			continue
 		}
 		if _, exists := dst[k]; exists {

@@ -23,6 +23,7 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		TopP:               r.TopP,
 		MaxOutputTokens:    r.MaxOutputTokens,
 		Stream:             r.Stream != nil && *r.Stream,
+		Background:         r.Background,
 		Store:              r.Store,
 		PreviousResponseID: r.PreviousResponseID,
 		Metadata:           r.Metadata,

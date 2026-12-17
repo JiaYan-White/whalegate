@@ -10,20 +10,27 @@ import "encoding/json"
 
 // Request is the body of POST /v1/chat/completions.
 type Request struct {
-	Model             string          `json:"model"`
-	Messages          []Message       `json:"messages"`
-	Tools             []Tool          `json:"tools,omitempty"`
-	ToolChoice        json.RawMessage `json:"tool_choice,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	Temperature       *float64        `json:"temperature,omitempty"`
-	TopP              *float64        `json:"top_p,omitempty"`
-	MaxTokens         *int            `json:"max_tokens,omitempty"`
-	MaxCompletionTok  *int            `json:"max_completion_tokens,omitempty"`
-	Stream            bool            `json:"stream,omitempty"`
-	StreamOptions     *StreamOptions  `json:"stream_options,omitempty"`
-	Stop              json.RawMessage `json:"stop,omitempty"`
-	ResponseFormat    json.RawMessage `json:"response_format,omitempty"`
-	User              string          `json:"user,omitempty"`
+	Model             string             `json:"model"`
+	Messages          []Message          `json:"messages"`
+	Tools             []Tool             `json:"tools,omitempty"`
+	ToolChoice        json.RawMessage    `json:"tool_choice,omitempty"`
+	ParallelToolCalls *bool              `json:"parallel_tool_calls,omitempty"`
+	Temperature       *float64           `json:"temperature,omitempty"`
+	TopP              *float64           `json:"top_p,omitempty"`
+	Seed              *int               `json:"seed,omitempty"`
+	PresencePenalty   *float64           `json:"presence_penalty,omitempty"`
+	FrequencyPenalty  *float64           `json:"frequency_penalty,omitempty"`
+	LogitBias         map[string]float64 `json:"logit_bias,omitempty"`
+	Logprobs          *bool              `json:"logprobs,omitempty"`
+	TopLogprobs       *int               `json:"top_logprobs,omitempty"`
+	N                 *int               `json:"n,omitempty"`
+	MaxTokens         *int               `json:"max_tokens,omitempty"`
+	MaxCompletionTok  *int               `json:"max_completion_tokens,omitempty"`
+	Stream            bool               `json:"stream,omitempty"`
+	StreamOptions     *StreamOptions     `json:"stream_options,omitempty"`
+	Stop              json.RawMessage    `json:"stop,omitempty"`
+	ResponseFormat    json.RawMessage    `json:"response_format,omitempty"`
+	User              string             `json:"user,omitempty"`
 
 	// Extra preserves request fields this struct does not model so a Chat
 	// upstream still receives them (reasoning_effort, seed, logprobs, ...).

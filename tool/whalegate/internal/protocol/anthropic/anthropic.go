@@ -18,13 +18,16 @@ type Request struct {
 	TopK          *int            `json:"top_k,omitempty"`
 	StopSequences []string        `json:"stop_sequences,omitempty"`
 	Thinking      *Thinking       `json:"thinking,omitempty"`
+	OutputConfig  json.RawMessage `json:"output_config,omitempty"` // beta: {"effort":"high",...}
 	Stream        bool            `json:"stream,omitempty"`
 	Metadata      *Metadata       `json:"metadata,omitempty"`
 }
 
-// Thinking enables extended thinking with a token budget.
+// Thinking enables extended thinking with a token budget. Type may be
+// "enabled", "disabled" or "adaptive" (beta); a freeform object is also kept in
+// Raw so a Messages→Messages hop never downgrades a beta field.
 type Thinking struct {
-	Type         string `json:"type"` // enabled | disabled
+	Type         string `json:"type"` // enabled | disabled | adaptive
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
@@ -60,6 +63,9 @@ type Block struct {
 
 	Thinking  string `json:"thinking,omitempty"`
 	Signature string `json:"signature,omitempty"`
+	// CacheControl is the prompt-cache breakpoint on this content block
+	// ({"type":"ephemeral","ttl":"5m"|"1h","scope":"global"}).
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // ImageSource is an image payload inside an image block.
@@ -72,9 +78,10 @@ type ImageSource struct {
 
 // Tool is a function tool definition.
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // ToolChoice selects how the model may use tools.

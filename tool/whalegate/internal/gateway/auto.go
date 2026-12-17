@@ -147,7 +147,17 @@ func (s *Server) orderAutoCandidates(cands []*platformRoute) []*platformRoute {
 			cooling = append(cooling, r)
 		}
 	}
-	if s.auto != nil && s.auto.cfg.Strategy == "round_robin" {
+	strategy := ""
+	if s.auto != nil {
+		strategy = s.auto.cfg.Strategy
+	}
+	// Latency/error-aware ordering: the default once there is something to
+	// measure, and opt-out via auto.weighted: false with strategy failover.
+	if s.weighted() && len(cands) > 1 {
+		healthy = orderByQuality(now, healthy)
+		cooling = orderByQuality(now, cooling)
+	}
+	if strategy == "round_robin" {
 		if len(healthy) > 1 {
 			n := int(s.auto.rr.Add(1)-1) % len(healthy)
 			healthy = append(healthy[n:], healthy[:n]...)
@@ -157,6 +167,18 @@ func (s *Server) orderAutoCandidates(cands []*platformRoute) []*platformRoute {
 		}
 	}
 	return append(healthy, cooling...)
+}
+
+// weighted reports whether auto sorts by measured quality. Unset follows the
+// strategy: failover gets quality ordering, round_robin keeps pure rotation.
+func (s *Server) weighted() bool {
+	if s.auto == nil {
+		return false
+	}
+	if s.auto.cfg.Weighted != nil {
+		return *s.auto.cfg.Weighted
+	}
+	return s.auto.cfg.Strategy != "round_robin"
 }
 
 // autoOrderedEligible returns every eligible candidate in preference order.
@@ -215,6 +237,9 @@ func (s *Server) autoPick(req *ir.Request) ([]*platformRoute, error) {
 		return nil, &routeSelectError{http.StatusNotFound, "auto_disabled",
 			"auto route is not enabled; set auto.enabled: true and auto.keys in config.yaml"}
 	}
+	// Aliases first: a client name may map to the upstream's, and a
+	// "platform/model" target pins the candidates to that platform.
+	_, pin := s.resolveAutoModel(req)
 	model := strings.TrimSpace(req.Model)
 	if model == "" || strings.EqualFold(model, "auto") {
 		for _, r := range s.autoOrderedEligible() {
@@ -235,10 +260,24 @@ func (s *Server) autoPick(req *ir.Request) ([]*platformRoute, error) {
 		}
 	}
 
+	need := requestedCaps(req)
 	var supporting []*platformRoute
 	for _, r := range s.auto.routes {
-		if s.routeSupportsModel(r, model) {
+		if pin != nil && r != pin {
+			continue
+		}
+		if s.routeSupportsModel(r, model) && r.supportsModelCaps(model, need) {
 			supporting = append(supporting, r)
+		}
+	}
+	if len(supporting) == 0 && pin == nil {
+		// Nothing can honour the declared capabilities; retry without the
+		// filter rather than refusing a request the upstream may still serve
+		// (capability metadata is advisory).
+		for _, r := range s.auto.routes {
+			if s.routeSupportsModel(r, model) {
+				supporting = append(supporting, r)
+			}
 		}
 	}
 	if len(supporting) == 0 {
@@ -317,14 +356,25 @@ func (s *Server) dispatchAuto(w http.ResponseWriter, r *http.Request, path strin
 		ClientKey: clientKeyHint(r),
 	}}
 	r = r.WithContext(withReqRec(r.Context(), rr))
-	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr}
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr, dialect: dialectForPath(path)}
 	w = sw
 	defer s.finishDispatch(rr, sw, start)
 
 	if !s.authenticateAuto(r) {
+		if s.throttleAuthFailure(w, r) {
+			return
+		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key for the auto route")
 		return
+	}
+	if s.tokens != nil {
+		if id := s.tokens.idFor("auto", bearerToken(r)); id != "" {
+			r = r.WithContext(withTokenID(r.Context(), id))
+			if !s.reserveFor(w, r, id) {
+				return
+			}
+		}
 	}
 	tgt := &routeTarget{auto: true, label: "auto", routes: s.auto.routes}
 	switch {
@@ -332,13 +382,45 @@ func (s *Server) dispatchAuto(w http.ResponseWriter, r *http.Request, path strin
 		s.handleAutoModels(w, r)
 	case path == "/v1/responses" && r.Method == http.MethodPost:
 		s.serveResponses(w, r, tgt)
+	case strings.HasPrefix(path, "/v1/responses/") && r.Method == http.MethodGet:
+		s.handleResponseGet(w, r, strings.TrimPrefix(path, "/v1/responses/"))
+	case strings.HasPrefix(path, "/v1/responses/") && r.Method == http.MethodPost:
+		s.handleResponseAction(w, r, strings.TrimPrefix(path, "/v1/responses/"))
 	case path == "/v1/messages" && r.Method == http.MethodPost:
 		s.serveMessages(w, r, tgt)
+	case path == "/v1/messages/count_tokens" && r.Method == http.MethodPost:
+		s.handleCountTokens(w, r, tgt)
 	case path == "/v1/chat/completions" && r.Method == http.MethodPost:
 		s.serveChatCompletions(w, r, tgt)
+	case strings.HasPrefix(path, "/v1/models/") && r.Method == http.MethodGet:
+		s.handleAutoModelGet(w, r, strings.TrimPrefix(path, "/v1/models/"))
 	default:
 		writeError(w, http.StatusNotFound, "unknown_path", "not found")
 	}
+}
+
+// handleAutoModelGet is the auto route's GET /v1/models/{id}: look up a model
+// across the aggregated catalog and name the platforms that can serve it.
+func (s *Server) handleAutoModelGet(w http.ResponseWriter, r *http.Request, id string) {
+	id = strings.TrimSpace(strings.TrimSuffix(id, "/"))
+	if id == "" || strings.Contains(id, "/") {
+		writeError(w, http.StatusNotFound, "unknown_path", "not found")
+		return
+	}
+	var on []string
+	for _, route := range s.auto.routes {
+		if s.autoRouteEligible(route) && s.routeSupportsModel(route, id) {
+			on = append(on, route.cfg.Name)
+		}
+	}
+	if len(on) == 0 {
+		writeError(w, http.StatusNotFound, "model_not_found", "no model named "+id)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "object": "model", "type": "model",
+		"created": time.Now().Unix(), "owned_by": "auto", "platforms": on,
+	})
 }
 
 // handleAutoModels lists the union of models the auto candidates advertise.

@@ -42,6 +42,9 @@ auto:
   # platforms: [openai, claude, pollinations]
   # failover (default: priority order) or round_robin (rotate among healthy ones)
   strategy: failover
+  # Order by measured quality (first-byte EWMA and error rate). Unset follows
+  # the strategy: on for failover, off for round_robin.
+  # weighted: true
 
 platforms:
   # ---- A 类：官方 / 兼容 Responses 接口，带真实 key --------------------------
@@ -61,6 +64,7 @@ platforms:
       - label: main
         api_key: ${OPENAI_API_KEY}
         weight: 2
+        # daily_quota: 2000           # 该账号每天最多服务多少次请求，0/省略 = 不限
       # - label: backup
       #   api_key: ${OPENAI_API_KEY_BACKUP}
     strategy: round_robin
@@ -72,6 +76,13 @@ platforms:
     models:
       - gpt-5.6-sol
       - gpt-5.1-codex
+    # 客户端模型名 → 上游模型名（平台自己的表优先于顶层 model_map）。
+    # 目标写成「平台名/模型」时，auto 会把该名字固定到这个平台。
+    # model_map:
+    #   gpt-4o: gpt-5.6-sol
+    # 可选：声明模型能力，auto 会跳过明确不支持该请求的平台。
+    # model_capabilities:
+    #   gpt-5.1-codex: { vision: true, tools: true, reasoning: true }
 
   # ---- 另一路 A 类：Anthropic 官方 -------------------------------------------
   - name: claude
@@ -79,6 +90,9 @@ platforms:
     base_url: https://api.anthropic.com
     profile: chrome_133
     timeout: 600s
+    # 走代理时填：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080（保留 TLS 指纹）。
+    # 顶层也支持 proxy: 作为所有平台的默认值。
+    # proxy: http://127.0.0.1:7890
     keys:
       - sk-local-claude-please-change
     accounts:

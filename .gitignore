@@ -6,6 +6,8 @@ tool/.gopath/
 # 二进制和发布目录都用 make release 重新生成，不占仓库体积。
 *.exe
 whalegate-release/
+# 单实例锁：运行时产物，内容是进程信息和控制台地址。
+whalegate.lock
 
 # --- 本地测试痕迹 ---
 # Codex 测试 HOME：session 日志、sqlite 库、缓存，属于运行时数据。

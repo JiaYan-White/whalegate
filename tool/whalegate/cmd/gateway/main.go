@@ -16,10 +16,12 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -80,6 +82,38 @@ func main() {
 	if err != nil {
 		fail(gui, log, "gateway init failed", err)
 		return
+	}
+	// One gateway per config directory. A second desktop double-click must open
+	// the running console, not start a twin that steals a fallback port and
+	// fights over the vault and the WorkBuddy token chain.
+	if err := srv.AcquireInstanceLock(configDir(*cfgPath)); err != nil {
+		if info, running := gateway.AsInstanceConflict(err); running {
+			// The lock file names the console of the instance that holds it. A
+			// descriptor inherited across a crash (or a stale copy) can leave it
+			// empty, so fall back to asking the usual loopback ports.
+			found := gateway.ProbeRunningInstances(gateway.CommonPorts, listenedPort(cfg.Listen))
+			url := info.ConsoleURL
+			if url == "" {
+				url = firstOr(found, "")
+			}
+			if url != "" {
+				log.Info("another instance is running, opening its console", "url", url)
+				if gui {
+					if werr := desktop.Run(desktop.Options{
+						Title: "鲸门 Whalegate", URL: url, Width: 1180, Height: 760,
+					}, log); werr != nil {
+						openInBrowser(url, log)
+					}
+					return
+				}
+				fmt.Println("whalegate 已在运行：", url)
+				return
+			}
+			fail(gui, log, "another instance is running",
+				fmt.Errorf("已在运行（pid %d），但读不到它的控制台地址；请先关闭它再启动", info.PID))
+			return
+		}
+		log.Warn("single-instance lock unavailable, continuing", "err", err)
 	}
 	// A desktop launch should survive a busy port; a configured service should
 	// report the failure it was told to use.
@@ -172,3 +206,30 @@ func newLogger(level string) *slog.Logger {
 }
 
 var _ = errors.Is
+
+// configDir is the directory that owns the instance lock: the one holding the
+// config file, so two different configs can each run a gateway.
+func configDir(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	return filepath.Dir(abs)
+}
+
+// listenedPort extracts the port of a listen address, 0 when unknown.
+func listenedPort(listen string) int {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(port)
+	return n
+}
+
+func firstOr(list []string, fallback string) string {
+	if len(list) > 0 {
+		return list[0]
+	}
+	return fallback
+}

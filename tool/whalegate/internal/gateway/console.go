@@ -67,15 +67,16 @@ func (p *loginProgress) requestCapture() {
 
 // stateResponse is what the console window polls.
 type stateResponse struct {
-	Version    string          `json:"version"`
-	Listen     string          `json:"listen"`
-	Uptime     string          `json:"uptime"`
-	Sealer     string          `json:"sealer"`
-	SessionDir string          `json:"session_dir,omitempty"`
-	Platforms  []platformState `json:"platforms"`
-	Login      *loginProgress  `json:"login,omitempty"`
-	Limits     config.Limits   `json:"limits"`
-	Auto       *autoState      `json:"auto,omitempty"`
+	Version    string           `json:"version"`
+	Listen     string           `json:"listen"`
+	Uptime     string           `json:"uptime"`
+	Sealer     string           `json:"sealer"`
+	SessionDir string           `json:"session_dir,omitempty"`
+	Platforms  []platformState  `json:"platforms"`
+	Login      *loginProgress   `json:"login,omitempty"`
+	Limits     config.Limits    `json:"limits"`
+	Auto       *autoState       `json:"auto,omitempty"`
+	Aliases    []modelAliasView `json:"aliases,omitempty"`
 }
 
 // autoState is the console's view of the aggregated /auto/v1 route.
@@ -123,6 +124,9 @@ type platformState struct {
 	// AccountLabels names the accounts so the console can offer a picker when a
 	// platform has more than one credential.
 	AccountLabels []string `json:"account_labels,omitempty"`
+	// AccountStats carries each account's live counters and cooldown, so the
+	// console can show which credential is actually being used and how.
+	AccountStats []AccountStat `json:"account_stats,omitempty"`
 	// HasKey / KeySource say whether the platform has a usable credential and
 	// where it came from. The key itself is never sent to the page.
 	HasKey     bool            `json:"has_key"`
@@ -170,10 +174,16 @@ func (c *console) mount(mux *http.ServeMux) {
 	mux.HandleFunc("/api/state", loopbackOnly(c.handleState))
 	mux.HandleFunc("/api/logs", loopbackOnly(c.handleLogs))
 	mux.HandleFunc("/api/requests", loopbackOnly(c.handleRequests))
+	mux.HandleFunc("/api/metrics", loopbackOnly(c.handleMetrics))
+	mux.HandleFunc("/api/diag", loopbackOnly(c.handleDiag))
+	mux.HandleFunc("/api/logs/download", loopbackOnly(c.handleLogDownload))
 	mux.HandleFunc("/api/stats", loopbackOnly(c.handleStats))
 	mux.HandleFunc("/api/models/refresh", loopbackOnly(c.handleModelsRefresh))
 	mux.HandleFunc("/api/keys", loopbackOnly(c.handleKeys))
+	// The trailing wildcard makes "/api/tokens/revoke-all" land here rather
+	// than in the SPA fallback, which answers {"unknown_path"}.
 	mux.HandleFunc("/api/tokens", loopbackOnly(c.handleTokens))
+	mux.HandleFunc("/api/tokens/", loopbackOnly(c.handleTokens))
 	mux.HandleFunc("/api/login", loopbackOnly(c.handleLogin))
 	mux.HandleFunc("/api/login/capture", loopbackOnly(c.handleLoginCapture))
 	mux.HandleFunc("/api/login/cancel", loopbackOnly(c.handleLoginCancel))
@@ -304,6 +314,14 @@ func (c *console) handleState(w http.ResponseWriter, r *http.Request) {
 		}
 		h := route.healthSnapshot()
 		row.Health = &h
+		row.AccountStats = route.accountStats(func(label string) string {
+			for _, a := range p.Accounts {
+				if a.Label == label {
+					return s.accountKeySource(p, a)
+				}
+			}
+			return "none"
+		})
 		row.Discovered = s.models.get(p.Name)
 		var wb *workbuddy.Adapter
 		if candidate, ok := route.adapter.(*workbuddy.Adapter); ok {
@@ -341,6 +359,7 @@ func (c *console) handleState(w http.ResponseWriter, r *http.Request) {
 		resp.Platforms = append(resp.Platforms, row)
 	}
 	resp.Auto = c.autoState()
+	resp.Aliases = c.consoleModelAliases()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -492,7 +511,13 @@ func (c *console) handleRequests(w http.ResponseWriter, r *http.Request) {
 		if n > 1000 {
 			n = 1000
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"records": c.srv.reqlog.Recent(n)})
+		// ?source=persisted reads yesterday's requests back from
+		// requests.jsonl; the default is the live in-memory ring.
+		records := c.srv.reqlog.Recent(n)
+		if r.URL.Query().Get("source") == "persisted" {
+			records = c.srv.readRequestLog(n)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"records": records})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or DELETE required")
 	}

@@ -68,6 +68,10 @@ type Part struct {
 	MediaType string
 	Detail    string
 	Refusal   string
+	// CacheControl is Anthropic's prompt-cache breakpoint JSON, carried
+	// verbatim on the part it was attached to. Other dialects ignore it:
+	// Responses/Chat have no wire form for a cache breakpoint.
+	CacheControl json.RawMessage
 }
 
 // Item is a single conversation element. One flat struct with a Kind
@@ -130,17 +134,22 @@ type Tool struct {
 	Description string
 	Parameters  json.RawMessage
 	Format      *CustomFormat
+	// CacheControl is Anthropic's tool-level cache breakpoint JSON.
+	CacheControl json.RawMessage
 }
 
 // Reasoning mirrors the reasoning effort/summary knobs of a request.
 //
 // BudgetTokens is Anthropic's extended-thinking budget. It has no Responses or
 // Chat equivalent, so a cross-dialect hop drops it rather than inventing an
-// effort level the client never asked for.
+// effort level the client never asked for. Adaptive marks thinking.type=adaptive;
+// Extra holds output_config verbatim so beta fields survive a Messages→Messages hop.
 type Reasoning struct {
 	Effort       string
 	Summary      string
 	BudgetTokens *int
+	Adaptive     bool
+	Extra        json.RawMessage
 }
 
 // ToolChoiceMode is the canonical, protocol-neutral way of asking the model to
@@ -204,10 +213,20 @@ type Request struct {
 	ToolChoice        *ToolChoice
 	ParallelToolCalls *bool
 
-	Temperature     *float64
-	TopP            *float64
-	TopK            *int
-	MaxOutputTokens *int
+	Temperature *float64
+	TopP        *float64
+	TopK        *int
+	// Seed, penalties, logit bias, logprobs and n are the sampling knobs that
+	// only some dialects model. they are carried across a chat↔chat hop so the
+	// request a client sent is not silently stripped of its parameters.
+	Seed             *int
+	PresencePenalty  *float64
+	FrequencyPenalty *float64
+	LogitBias        map[string]float64
+	Logprobs         *bool
+	TopLogprobs      *int
+	N                *int
+	MaxOutputTokens  *int
 	// StopSequences is the canonical form of chat's "stop" and Anthropic's
 	// "stop_sequences". Responses has no such parameter, so that dialect keeps
 	// the client's own copy via RawBody and drops it when translating in.
@@ -222,6 +241,12 @@ type Request struct {
 	Metadata  map[string]string
 	Reasoning *Reasoning
 	Text      *TextConfig
+
+	// Background and Cancel handle the Responses background-mode flags
+	// explicitly (see responses.go). Background asks for an async response;
+	// Cancel is POST /v1/responses/{id}/cancel.
+	Background *bool
+	Cancel     bool
 
 	// SourceProtocol records the dialect RawBody arrived in. It is set by the
 	// protocol decoders, never by callers that build a Request directly.

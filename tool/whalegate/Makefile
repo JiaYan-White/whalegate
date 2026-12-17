@@ -11,7 +11,7 @@
 SHELL := /bin/bash
 
 # Version stamped into -version and the console.
-VERSION ?= 0.3.2
+VERSION ?= 0.4.0
 # Release output. Override for CI or a different layout.
 RELEASE_DIR ?= ../../whalegate-release
 

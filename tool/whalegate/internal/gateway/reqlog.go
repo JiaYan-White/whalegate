@@ -24,6 +24,9 @@ type RequestRecord struct {
 	// request; empty for direct /p/<platform> traffic (Platform already says it).
 	RoutePlatform string `json:"route_platform"`
 	Model         string `json:"model"`
+	// UpstreamModel is the model id actually sent upstream when an alias or a
+	// platform model_map rewrote the client's name; empty when unchanged.
+	UpstreamModel string `json:"upstream_model"`
 	Account       string `json:"account"`
 	ClientKey     string `json:"client_key"`
 	Status        int    `json:"status"`
@@ -99,6 +102,16 @@ func (q *reqRec) setModel(model string) {
 	}
 	q.mu.Lock()
 	q.rec.Model = model
+	q.mu.Unlock()
+}
+
+// setUpstreamModel records the rewritten model id an alias produced.
+func (q *reqRec) setUpstreamModel(model string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.rec.UpstreamModel = model
 	q.mu.Unlock()
 }
 
@@ -199,9 +212,16 @@ type statusWriter struct {
 	rec         *reqRec
 	status      int
 	wroteHeader bool
+	// dialect selects the error envelope shape for this proxied request. Empty
+	// means Responses, the console's own vocabulary.
+	dialect wireDialect
 }
 
 var _ http.Flusher = (*statusWriter)(nil)
+
+// Unwrap exposes the underlying writer to middleware that needs it (compression,
+// access logging), without losing the dispatch recorder.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // WriteHeader records the first status and forwards it.
 func (w *statusWriter) WriteHeader(status int) {

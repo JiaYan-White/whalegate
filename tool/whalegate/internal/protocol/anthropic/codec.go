@@ -23,9 +23,20 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		StopSequences:  r.StopSequences,
 		Stream:         r.Stream,
 	}
-	if r.Thinking != nil && r.Thinking.Type == "enabled" {
-		budget := r.Thinking.BudgetTokens
-		out.Reasoning = &ir.Reasoning{BudgetTokens: &budget}
+	if r.Thinking != nil {
+		switch r.Thinking.Type {
+		case "enabled":
+			budget := r.Thinking.BudgetTokens
+			out.Reasoning = &ir.Reasoning{BudgetTokens: &budget}
+		case "adaptive":
+			out.Reasoning = &ir.Reasoning{Adaptive: true}
+		}
+	}
+	if len(r.OutputConfig) > 0 {
+		if out.Reasoning == nil {
+			out.Reasoning = &ir.Reasoning{}
+		}
+		out.Reasoning.Extra = append(json.RawMessage(nil), r.OutputConfig...)
 	}
 	if r.MaxTokens > 0 {
 		n := r.MaxTokens
@@ -35,7 +46,9 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 		out.Metadata = map[string]string{"user_id": r.Metadata.UserID}
 	}
 
-	// System prompt: string or []Block.
+	// System prompt: string or []Block. A cache breakpoint on a system block is
+	// re-attached to the *first* instruction text part when re-encoding to
+	// Messages, preserving the provider's caching behaviour.
 	if sys := decodeTextBlocks(r.System); sys != "" {
 		out.Instructions = sys
 	}
@@ -52,10 +65,11 @@ func DecodeRequest(body []byte) (*ir.Request, error) {
 
 	for _, t := range r.Tools {
 		out.Tools = append(out.Tools, ir.Tool{
-			Kind:        ir.ToolFunction,
-			Name:        t.Name,
-			Description: t.Description,
-			Parameters:  t.InputSchema,
+			Kind:         ir.ToolFunction,
+			Name:         t.Name,
+			Description:  t.Description,
+			Parameters:   t.InputSchema,
+			CacheControl: t.CacheControl,
 		})
 	}
 	if r.ToolChoice != nil {
@@ -123,9 +137,11 @@ func blocksToUserItems(blocks []Block) []ir.Item {
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
-			pending = append(pending, ir.Part{Type: ir.PartInputText, Text: b.Text})
+			pending = append(pending, ir.Part{
+				Type: ir.PartInputText, Text: b.Text, CacheControl: b.CacheControl,
+			})
 		case "image":
-			p := ir.Part{Type: ir.PartImage}
+			p := ir.Part{Type: ir.PartImage, CacheControl: b.CacheControl}
 			if b.Source != nil {
 				if b.Source.Type == "base64" {
 					p.ImageURL = "data:" + b.Source.MediaType + ";base64," + b.Source.Data
@@ -165,7 +181,9 @@ func blocksToAssistantItems(blocks []Block) []ir.Item {
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
-			pending = append(pending, ir.Part{Type: ir.PartOutputText, Text: b.Text})
+			pending = append(pending, ir.Part{
+				Type: ir.PartOutputText, Text: b.Text, CacheControl: b.CacheControl,
+			})
 		case "thinking":
 			flush()
 			items = append(items, ir.Item{

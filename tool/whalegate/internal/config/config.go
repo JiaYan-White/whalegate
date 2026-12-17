@@ -13,6 +13,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -33,6 +34,13 @@ type Config struct {
 	SessionDir string `yaml:"session_dir"`
 	// Platforms is the list of proxied platforms.
 	Platforms []Platform `yaml:"platforms"`
+	// ModelMap aliases client model names to upstream ones on every route that
+	// does not declare its own (platform model_map wins). A target may be
+	// "platform/model" to redirect /auto/v1 to a specific platform.
+	ModelMap map[string]string `yaml:"model_map"`
+	// Proxy is the default proxy for every platform that does not set its own
+	// ("http://127.0.0.1:7890", "socks5://127.0.0.1:1080"). Empty means direct.
+	Proxy string `yaml:"proxy"`
 	// Auto is the optional aggregated route (/auto/v1/...). It picks a ready
 	// platform that advertises the requested model and fails over between them.
 	Auto   AutoConfig `yaml:"auto"`
@@ -50,6 +58,9 @@ type AuthConfig struct {
 	TokenFile   string   `yaml:"token_file"`
 	CORSOrigins []string `yaml:"cors_origins"`
 }
+
+// Proxy is the top-level default for every platform that does not set its own.
+//	proxy: http://127.0.0.1:7890
 
 // Platform is one upstream provider with its own identity, key and URL space.
 type Platform struct {
@@ -74,6 +85,11 @@ type Platform struct {
 	// Profile selects a TLS fingerprint for web-session platforms
 	// (chrome_133, chrome_150, safari_18_5, ...).
 	Profile string `yaml:"profile"`
+
+	// Proxy routes this platform's upstream traffic through a proxy
+	// ("http://127.0.0.1:7890", "socks5://..."). Empty inherits proxy from the
+	// top level. The TLS fingerprint is kept through the tunnel.
+	Proxy string `yaml:"proxy"`
 
 	// Path overrides the adapter's request path. Empty means the adapter's
 	// default ("/v1/chat/completions" for openai_chat, "/v1/responses" for
@@ -130,6 +146,14 @@ type Platform struct {
 	// means the 60s default.
 	FirstByteTimeout Duration `yaml:"first_byte_timeout"`
 
+	// ModelMap aliases client model names to this platform's upstream names.
+	// It wins over the top-level model_map. A "platform/model" target is
+	// reduced to "model" on this route (the platform is already fixed).
+	ModelMap map[string]string `yaml:"model_map"`
+	// ModelCaps declares what each model accepts, so auto can skip a candidate
+	// that cannot honour the request (images, tools, ...) instead of failing.
+	ModelCaps map[string]ModelCapability `yaml:"model_capabilities"`
+
 	// Disabled is set during normalization when an API-key platform has no
 	// resolved credential. Keeping the platform in the config lets the console
 	// explain what is missing without preventing other platforms from starting.
@@ -149,6 +173,24 @@ type Account struct {
 	SessionRef string   `yaml:"session_ref"`
 	Weight     int      `yaml:"weight"`
 	Models     []string `yaml:"models"`
+
+	// DailyQuota caps how many requests this account may serve per local day.
+	// Zero means unlimited. The gateway does not know how the upstream meters
+	// the account, so this is the user's own "don't burn one key" guard; when it
+	// is reached the account is skipped and the platform fails over to the next.
+	DailyQuota int `yaml:"daily_quota"`
+}
+
+// ModelCapability declares what one model accepts. Pointers distinguish "not
+// declared" from "declared false": an undeclared capability never removes a
+// model from routing, a declared false does.
+type ModelCapability struct {
+	Vision    *bool `yaml:"vision"`
+	Reasoning *bool `yaml:"reasoning"`
+	Tools     *bool `yaml:"tools"`
+	JSON      *bool `yaml:"json"`
+	// Context is the context window in tokens, zero when unknown.
+	Context int `yaml:"context"`
 }
 
 // Ref identifies the account for logging and vault lookup.
@@ -206,6 +248,12 @@ type AutoConfig struct {
 	Platforms []string `yaml:"platforms"`
 	// Strategy is "failover" (default: priority order) or "round_robin".
 	Strategy string `yaml:"strategy"`
+	// Weighted enables latency- and error-aware ordering on top of the
+	// strategy: a candidate's recent success rate and time-to-first-byte decide
+	// its position. Unset means on for failover (free providers vary wildly) and
+	// off for round_robin (whose whole point is equal rotation); set it
+	// explicitly to override.
+	Weighted *bool `yaml:"weighted"`
 }
 
 // Limits bounds concurrency. Zero means "use the built-in default".
@@ -387,6 +435,12 @@ func (c *Config) normalize() error {
 	if len(c.Platforms) == 0 {
 		return fmt.Errorf("config: at least one platform is required")
 	}
+	if c.Proxy != "" {
+		c.Proxy = strings.TrimSpace(c.Proxy)
+		if err := validateProxyURL(c.Proxy, "top-level"); err != nil {
+			return err
+		}
+	}
 	names := map[string]bool{}
 	paths := map[string]bool{}
 	listens := map[string]bool{c.Listen: true}
@@ -421,6 +475,33 @@ func (c *Config) normalize() error {
 		}
 		if p.RPM < 0 {
 			return fmt.Errorf("config: platform %q rpm must be >= 0", p.Name)
+		}
+		if p.Proxy != "" {
+			if err := validateProxyURL(p.Proxy, "platform "+p.Name); err != nil {
+				return err
+			}
+		}
+		seenAlias := map[string]bool{}
+		for from, to := range p.ModelMap {
+			f, t := strings.TrimSpace(from), strings.TrimSpace(to)
+			if f == "" || t == "" {
+				return fmt.Errorf("config: platform %q has an empty model_map entry", p.Name)
+			}
+			if strings.Count(t, "/") > 1 || strings.HasSuffix(t, "/") {
+				return fmt.Errorf("config: platform %q model_map %q -> %q must be a model id or platform/model", p.Name, f, t)
+			}
+			if seenAlias[f] {
+				return fmt.Errorf("config: platform %q model_map names %q twice", p.Name, f)
+			}
+			seenAlias[f] = true
+		}
+		for model, c := range p.ModelCaps {
+			if strings.TrimSpace(model) == "" {
+				return fmt.Errorf("config: platform %q has a model_capabilities entry with no model", p.Name)
+			}
+			if c.Context < 0 {
+				return fmt.Errorf("config: platform %q model %q has a negative context size", p.Name, model)
+			}
 		}
 		if p.Listen != "" {
 			if listens[p.Listen] {
@@ -509,6 +590,18 @@ func (c *Config) normalize() error {
 	default:
 		return fmt.Errorf("config: auto.strategy has unknown value %q", c.Auto.Strategy)
 	}
+	for from, to := range c.ModelMap {
+		f, t := strings.TrimSpace(from), strings.TrimSpace(to)
+		if f == "" || t == "" {
+			return fmt.Errorf("config: model_map has an empty entry")
+		}
+		if strings.Count(t, "/") > 1 || strings.HasSuffix(t, "/") {
+			return fmt.Errorf("config: model_map %q -> %q must be a model id or platform/model", f, t)
+		}
+		if platform, _ := splitModelTarget(t); platform != "" && c.PlatformByName(platform) == nil {
+			return fmt.Errorf("config: model_map %q -> %q names unknown platform %q", f, t, platform)
+		}
+	}
 	if len(c.Auto.Keys) == 0 && c.Auth.Token != "" {
 		c.Auto.Keys = []string{c.Auth.Token}
 	}
@@ -557,6 +650,52 @@ func (c *Config) PlatformByName(name string) *Platform {
 		}
 	}
 	return nil
+}
+
+// splitModelTarget separates "platform/model" into its parts; a plain model id
+// returns an empty platform.
+// ProxyFor returns the proxy a platform's upstream traffic uses: its own, else
+// the top-level default.
+func (c *Config) ProxyFor(p *Platform) string {
+	if p != nil && p.Proxy != "" {
+		return p.Proxy
+	}
+	return c.Proxy
+}
+
+// validateProxyURL accepts http, https and socks5 proxies with a host:port.
+func validateProxyURL(raw, where string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("config: %s proxy %q: %v", where, raw, err)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("config: %s proxy %q must use http://, https:// or socks5://", where, raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("config: %s proxy %q has no host", where, raw)
+	}
+	return nil
+}
+
+// AccountQuota returns the declared daily request quota of an account, 0 when
+// unlimited or unknown.
+func (p *Platform) AccountQuota(label string) int {
+	for _, a := range p.Accounts {
+		if a.Label == label {
+			return a.DailyQuota
+		}
+	}
+	return 0
+}
+
+func splitModelTarget(target string) (platform, model string) {
+	if i := strings.IndexByte(target, '/'); i > 0 {
+		return target[:i], target[i+1:]
+	}
+	return "", target
 }
 
 func dedupeStrings(in []string) []string {

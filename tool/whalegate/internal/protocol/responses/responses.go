@@ -21,6 +21,7 @@ type Request struct {
 	TopP               *float64          `json:"top_p,omitempty"`
 	MaxOutputTokens    *int              `json:"max_output_tokens,omitempty"`
 	Stream             *bool             `json:"stream,omitempty"`
+	Background         *bool             `json:"background,omitempty"`
 	Store              *bool             `json:"store,omitempty"`
 	PreviousResponseID string            `json:"previous_response_id,omitempty"`
 	Metadata           map[string]string `json:"metadata,omitempty"`

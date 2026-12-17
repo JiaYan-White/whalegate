@@ -128,6 +128,28 @@ func (a *AnthropicAdapter) Models(ctx context.Context, cred Credential) ([]strin
 	return ids, nil
 }
 
+// CountTokens forwards /v1/messages/count_tokens to a native Anthropic
+// upstream, including cache_control / thinking beta fields the gateway does not
+// model. It returns the provider's own input_tokens estimate.
+func (a *AnthropicAdapter) CountTokens(ctx context.Context, cred Credential, body []byte) (int, error) {
+	h := a.headers(cred)
+	delete(h, "Accept")
+	status, header, data, err := doJSON(ctx, a.Doer, "POST", joinURL(a.BaseURL, "/v1/messages/count_tokens"), h, body)
+	if err != nil {
+		return 0, err
+	}
+	if status != 200 {
+		return 0, NewStatusError(status, header.Get("Retry-After"), data)
+	}
+	var out struct {
+		InputTokens int `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, err
+	}
+	return out.InputTokens, nil
+}
+
 func anthropicFinish(stop string) string {
 	switch stop {
 	case "tool_use":

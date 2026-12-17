@@ -24,16 +24,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"whalegate/internal/config"
-	"whalegate/internal/ir"
 	"whalegate/internal/logbuf"
-	"whalegate/internal/protocol/anthropic"
-	"whalegate/internal/protocol/responses"
 	"whalegate/internal/session"
 	"whalegate/internal/upstream"
 	"whalegate/internal/webui"
@@ -83,8 +81,22 @@ type Server struct {
 	auto *autoRoute
 	// stats persists per-day usage counters for the console's usage panel.
 	stats *usageStore
-	// models caches explicit upstream model discovery per platform.
+	// models caches and persists upstream model discovery per platform.
 	models *modelCache
+	// authFails throttles brute-force attempts on non-loopback listeners,
+	// keyed by the TCP peer's IP.
+	authFails *authFailureLimiter
+	// respStore holds Responses state for previous_response_id / GET, when the
+	// client asked for store: true.
+	respStore *responseStore
+	// modelAliases is the top-level model_map; each route merges it with its own.
+	modelAliases modelMap
+	// ownModelAliases is the top-level map alone (no route copies), for display.
+	ownModelAliases modelMap
+	// instance is the single-instance lock on <config dir>/whalegate.lock.
+	instance *instanceLock
+	// keyUsage enforces per-client-key budgets (P1-21).
+	keyUsage *keyUsageStore
 }
 
 // platformRoute is one platform's adapter + pool + key set.
@@ -93,6 +105,9 @@ type platformRoute struct {
 	adapter upstream.Adapter
 	pool    *upstream.Pool
 	keys    [][]byte
+	// modelMap and caps are compiled from config at build time.
+	modelMap modelMap
+	caps     map[string]*capView
 
 	// Per-platform limits (nil/zero when unset). Acquired per request and
 	// released when the turn finishes.
@@ -111,6 +126,12 @@ type platformRoute struct {
 	coolUntil   time.Time
 	lastError   string
 	lastErrorAt time.Time
+	// stats is the EWMA latency / error-rate window auto uses when
+	// auto.weighted is on (P1-18).
+	stats routeStats
+	// accts holds per-account runtime counters for the console (P1-20).
+	acctMu sync.Mutex
+	accts  map[string]*accountCounter
 }
 
 // New builds a server from config. It constructs one adapter per platform.
@@ -133,7 +154,7 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 	// Chrome fingerprint is enough for the API-key platforms; web-session
 	// platforms get their own per-account clients later (P2) because cookies
 	// must not be mixed across fingerprints.
-	doer, err := upstream.NewClient("chrome_133", 5*time.Minute)
+	doer, err := upstream.NewClientWithProxy("chrome_133", 5*time.Minute, cfg.Proxy)
 	if err != nil {
 		return nil, fmt.Errorf("gateway: build http client: %w", err)
 	}
@@ -148,18 +169,27 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		maxRequests = 128
 	}
 	s := &Server{
-		cfg:     cfg,
-		log:     log,
-		doer:    doer,
-		sem:     make(chan struct{}, maxStreams),
-		reqSem:  make(chan struct{}, maxRequests),
-		byName:  map[string]*platformRoute{},
-		logbuf:  buf,
-		reqlog:  newRequestLog(500),
-		models:  newModelCache(),
-		version: version,
+		cfg:       cfg,
+		log:       log,
+		doer:      doer,
+		sem:       make(chan struct{}, maxStreams),
+		reqSem:    make(chan struct{}, maxRequests),
+		byName:    map[string]*platformRoute{},
+		logbuf:    buf,
+		reqlog:    newRequestLog(500),
+		models:    newModelCache(),
+		authFails: newAuthFailureLimiter(),
+		respStore: newResponseStore(),
+		keyUsage:  newKeyUsageStore(),
+		version:   version,
 	}
 	s.console = newConsole(s)
+	aliases, err := compileModelMap(cfg.ModelMap, "model_map")
+	if err != nil {
+		return nil, fmt.Errorf("gateway: %w", err)
+	}
+	s.modelAliases = aliases
+	s.ownModelAliases = aliases
 	if err := s.openVault(); err != nil {
 		// A broken vault must not stop the API-key platforms from working: the
 		// web platforms degrade to "needs login" and everything else runs.
@@ -184,6 +214,9 @@ func New(cfg *config.Config, log *slog.Logger, version string) (*Server, error) 
 		s.byName[p.Name] = route
 	}
 	s.auto = s.buildAuto()
+	// Load last-known catalogs so /v1/models and auto can answer even when the
+	// upstream's model endpoint is down on this launch.
+	s.loadModelCatalog()
 	return s, nil
 }
 
@@ -194,8 +227,8 @@ func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
 	// up front costs nothing because construction performs no I/O.
 	timeout := p.Timeout.D(10 * time.Minute)
 	doer := s.doer
-	if p.Profile != "" || p.IsWebSession() {
-		d, err := upstream.NewClient(p.Profile, timeout)
+	if p.Profile != "" || p.IsWebSession() || s.cfg.ProxyFor(p) != s.cfg.Proxy {
+		d, err := upstream.NewClientWithProxy(p.Profile, timeout, s.cfg.ProxyFor(p))
 		if err != nil {
 			return nil, fmt.Errorf("gateway: platform %q tls client: %w", p.Name, err)
 		}
@@ -244,9 +277,24 @@ func (s *Server) buildRoute(p *config.Platform) (*platformRoute, error) {
 		pool:    upstream.NewPool(*p),
 		keys:    keys,
 	}
+	if err := s.compileRouteModels(route); err != nil {
+		return nil, err
+	}
 	initRouteLimits(route)
 	s.applyKeyState(route)
 	return route, nil
+}
+
+// compileRouteModels builds the route's alias and capability tables. The
+// top-level model_map is compiled once in New; a route's own map wins.
+func (s *Server) compileRouteModels(route *platformRoute) error {
+	models, caps, err := compileRouteModels(route.cfg, s.modelAliases)
+	if err != nil {
+		return fmt.Errorf("gateway: %w", err)
+	}
+	route.modelMap = models
+	route.caps = caps
+	return nil
 }
 
 // accountKeySource reports where an account's credential comes from: the config
@@ -335,7 +383,8 @@ func (s *Server) Handler() http.Handler {
 	// catch-all, like the console API.
 	mux.HandleFunc("/auto/", s.handleAutoRoot)
 	mux.HandleFunc("/", s.handlePlatformRoot)
-	return withCORS(s.cfg.Auth.CORSOrigins, mux)
+	return withCompression(withSecurityHeaders(withCORS(s.cfg.Auth.CORSOrigins,
+		s.withRecoverAndRequestID(mux))))
 }
 
 // DedicatedHandler returns the handler for a platform with its own listener.
@@ -347,7 +396,8 @@ func (s *Server) DedicatedHandler(route *platformRoute) http.Handler {
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		s.dispatch(w, r, route, r.URL.Path)
 	})
-	return withCORS(s.cfg.Auth.CORSOrigins, mux)
+	return withSecurityHeaders(withCORS(s.cfg.Auth.CORSOrigins,
+		s.withRecoverAndRequestID(mux)))
 }
 
 // handlePlatformRoot routes /p/<name>/v1/...
@@ -396,7 +446,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 		ClientKey: clientKeyHint(r),
 	}}
 	r = r.WithContext(withReqRec(r.Context(), rr))
-	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr}
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, rec: rr, dialect: dialectForPath(path)}
 	w = sw
 	defer s.finishDispatch(rr, sw, start)
 	if disabled, reason := s.routeState(route); disabled {
@@ -404,22 +454,47 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, route *platfor
 		return
 	}
 	if !s.authenticate(r, route) {
+		if s.throttleAuthFailure(w, r) {
+			return
+		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key for this platform")
 		return
+	}
+	if id := s.tokens.idFor(route.cfg.Name, bearerToken(r)); id != "" {
+		r = r.WithContext(withTokenID(r.Context(), id))
+		if !s.reserveFor(w, r, id) {
+			return
+		}
 	}
 	switch {
 	case path == "/v1/models" && r.Method == http.MethodGet:
 		s.handleModels(w, r, route)
 	case path == "/v1/responses" && r.Method == http.MethodPost:
 		s.handleResponses(w, r, route)
+	case strings.HasPrefix(path, "/v1/responses/") && r.Method == http.MethodGet:
+		s.handleResponseGet(w, r, strings.TrimPrefix(path, "/v1/responses/"))
+	case strings.HasPrefix(path, "/v1/responses/") && r.Method == http.MethodPost:
+		s.handleResponseAction(w, r, strings.TrimPrefix(path, "/v1/responses/"))
 	case path == "/v1/messages" && r.Method == http.MethodPost:
 		s.handleMessages(w, r, route)
+	case path == "/v1/messages/count_tokens" && r.Method == http.MethodPost:
+		s.handleCountTokens(w, r, tgtForRoute(route))
 	case path == "/v1/chat/completions" && r.Method == http.MethodPost:
 		s.handleChatCompletions(w, r, route)
+	case strings.HasPrefix(path, "/v1/models/") && r.Method == http.MethodGet:
+		s.handleModelGet(w, r, route, strings.TrimPrefix(path, "/v1/models/"))
+	case path == "/v1/embeddings" && r.Method == http.MethodPost:
+		s.handlePassthrough(w, r, route, "embeddings")
+	case path == "/v1/images/generations" && r.Method == http.MethodPost:
+		s.handlePassthrough(w, r, route, "images/generations")
 	default:
 		writeError(w, http.StatusNotFound, "unknown_path", "not found")
 	}
+}
+
+func tgtForRoute(route *platformRoute) *routeTarget {
+	return &routeTarget{label: route.cfg.Name, routes: []*platformRoute{route}}
 }
 
 // finishDispatch finalises one proxied request: it snapshots the record, adds
@@ -440,6 +515,8 @@ func (s *Server) finishDispatch(rr *reqRec, sw *statusWriter, start time.Time) {
 	if s.stats != nil {
 		s.stats.Record(out)
 	}
+	s.appendRequestRecord(out)
+	s.trimRequestLog()
 }
 
 // authenticate checks the bearer token (or x-api-key) against the keys the
@@ -523,9 +600,6 @@ func (s *Server) releaseRequestSlot() { <-s.reqSem }
 
 // shutdown gracefully stops every listener this server owns.
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.stats != nil {
-		s.stats.Close()
-	}
 	var mu sync.Mutex
 	var firstErr error
 	for _, srv := range s.servers {
@@ -536,6 +610,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			}
 			mu.Unlock()
 		}
+	}
+	// Close the usage store LAST: in-flight requests are still finishing while
+	// the listeners drain, and their final counters would be lost if the store
+	// had already stopped accepting writes.
+	if s.stats != nil {
+		s.stats.Close()
+	}
+	if s.instance != nil {
+		_ = s.instance.Release()
 	}
 	return firstErr
 }
@@ -554,14 +637,32 @@ func (s *Server) Listen(ctx context.Context) error {
 // window only opens after the port is known, and the port is known only after
 // binding.
 func (s *Server) Start() error {
+	if err := checkListenSecurity(s.cfg.Listen); err != nil {
+		return err
+	}
+	for _, route := range s.routes {
+		if route.cfg.Listen != "" {
+			if err := checkListenSecurity(route.cfg.Listen); err != nil {
+				return fmt.Errorf("gateway: platform %q: %w", route.cfg.Name, err)
+			}
+		}
+	}
 	ln, err := s.listenMain()
 	if err != nil {
 		return err
 	}
 	s.addr = ln.Addr().String()
+	if s.instance != nil {
+		if err := s.instance.Advertise(s.ConsoleURL()); err != nil {
+			s.log.Warn("could not advertise console URL in the instance lock", "err", err)
+		}
+	}
 	main := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		// No WriteTimeout: SSE streams legitimately stay open for minutes.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
 	}
 	s.servers = append(s.servers, main)
 	errCh := make(chan error, len(s.routes)+1)
@@ -582,7 +683,10 @@ func (s *Server) Start() error {
 		if err != nil {
 			return fmt.Errorf("gateway: platform %q listen %s: %w", route.cfg.Name, route.cfg.Listen, err)
 		}
-		srv := &http.Server{Handler: s.DedicatedHandler(route), ReadHeaderTimeout: 15 * time.Second}
+		srv := &http.Server{
+			Handler: s.DedicatedHandler(route), ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10,
+		}
 		s.servers = append(s.servers, srv)
 		go func(name string, srv *http.Server, ln net.Listener) {
 			// srv.Addr is never set here, so log the bound listener's address:
@@ -597,6 +701,31 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// checkListenSecurity refuses a non-loopback listener unless the operator has
+// explicitly acknowledged the risk. The console is loopback-only and the proxy
+// speaks plain HTTP: exposing either on a LAN address would hand remote clients
+// the local API keys and (worse) the console's login controls. TLS termination
+// by a trusted reverse proxy counts, hence WHALEGATE_ALLOW_REMOTE=1 (or the
+// more explicit ...=insecure-ack); the default stays closed.
+func checkListenSecurity(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("gateway: invalid listen address %q: %w", addr, err)
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ack := strings.ToLower(strings.TrimSpace(os.Getenv("WHALEGATE_ALLOW_REMOTE")))
+	if ack == "1" || ack == "true" || ack == "insecure-ack" {
+		return nil
+	}
+	return fmt.Errorf("gateway: listen %q is not loopback; local keys, the console API and plain HTTP would be exposed on the network. "+
+		"Put a TLS reverse proxy in front (then set WHALEGATE_ALLOW_REMOTE=1), or set WHALEGATE_ALLOW_REMOTE=insecure-ack to accept the risk explicitly", addr)
+}
+
 // json helpers -------------------------------------------------------------
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -605,17 +734,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, code, msg string) {
-	// Record the code and message for the request log without touching the
-	// response body: a wrapped writer (dispatch) learns what the client was
-	// told; an unwrapped one (the console) simply ignores this.
-	if sw, ok := w.(*statusWriter); ok {
-		sw.setError(code, msg)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(responses.ErrorEnvelope{Error: responses.APIError{Code: code, Message: msg}})
-}
+// corsAllowedHeaders lists every header a browser client may send that the
+// gateway cares about. Claude Code sends anthropic-version / anthropic-beta,
+// Codex sends openai-beta, and every client may echo X-Request-Id; omitting them
+// made those requests fail the CORS preflight before reaching any handler.
+const corsAllowedHeaders = "authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta, x-request-id, x-whalegate"
 
 func withCORS(origins []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -623,12 +746,33 @@ func withCORS(origins []string, next http.Handler) http.Handler {
 		if origin != "" && originAllowed(origin, origins) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type, x-api-key")
+			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			// SDKs read these to correlate failures and honour backpressure.
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Retry-After")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withSecurityHeaders hardens the console page and JSON responses against
+// clickjacking, MIME sniffing and referrer leakage. The console is a single
+// embedded page with no external assets, so a strict CSP is possible without
+// breaking it: inline scripts/styles are still needed until the asset split.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/console") {
+			h.Set("Content-Security-Policy",
+				"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "+
+					"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -668,6 +812,3 @@ func originAllowed(origin string, allow []string) bool {
 	}
 	return false
 }
-
-var _ = anthropic.Request{}
-var _ = ir.FinishStop
